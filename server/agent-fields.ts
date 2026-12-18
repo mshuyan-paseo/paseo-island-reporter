@@ -10,6 +10,7 @@ export interface AgentLike {
   title?: string | null;
   status?: string | null;
   labels?: Record<string, string> | null;
+  parentAgentId?: string | null;
   background?: boolean | null;
   archivedAt?: string | null;
   requiresAttention?: boolean | null;

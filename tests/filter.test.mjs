@@ -22,6 +22,19 @@ test('dirty label with only parent-server-id excluded', () => {
   assert.equal(isMainSession(main({ labels: { 'paseo.parent-server-id': 'srv_other' } })), false);
 });
 
+test('parent field only (parentAgentId, no labels) excluded', () => {
+  assert.equal(isMainSession(main({ parentAgentId: 'parent-1' })), false);
+});
+
+test('parent field empty/null does not exclude by itself', () => {
+  assert.equal(isMainSession(main({ parentAgentId: '' })), true);
+  assert.equal(isMainSession(main({ parentAgentId: null })), true);
+});
+
+test('parent field plus cross-host server label excluded', () => {
+  assert.equal(isMainSession(main({ parentAgentId: 'remote-parent', labels: { 'paseo.parent-server-id': 'srv_other' } })), false);
+});
+
 test('parent label present with empty value still excluded (presence, not truthiness)', () => {
   assert.equal(isMainSession(main({ labels: { 'paseo.parent-agent-id': '' } })), false);
 });
