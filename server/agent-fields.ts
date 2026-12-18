@@ -1,0 +1,21 @@
+/**
+ * Minimal structural view of the agent fields this plugin reads. The official directory
+ * subscription upsert carries the full agent snapshot (protocol AgentSnapshotPayload), while a
+ * paginated list entry is AgentListItemPayload; both expose the fields below. Reading defensively
+ * (optional/nullable) keeps the classifier correct across either shape. Field provenance is
+ * recorded in impl-04-report.md (SDK file:line).
+ */
+export interface AgentLike {
+  id: string;
+  title?: string | null;
+  status?: string | null;
+  labels?: Record<string, string> | null;
+  background?: boolean | null;
+  archivedAt?: string | null;
+  requiresAttention?: boolean | null;
+  attentionReason?: string | null;
+  attentionTimestamp?: string | null;
+  waitingOn?: number | null;
+  pendingPermissions?: readonly unknown[] | null;
+  updatedAt?: string | null;
+}
