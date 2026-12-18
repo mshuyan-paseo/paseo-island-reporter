@@ -93,3 +93,18 @@ test('child sessions are never tracked', () => {
   const r = t.reconcile([completed('child', { labels: { 'paseo.parent-server-id': 'srv_x' } })], T0);
   assert.equal(r.sessions.length, 0);
 });
+
+test('idle main session waiting on subagents keeps running, completes only when waitingOn drops to 0', () => {
+  const t = new SessionTracker();
+  t.reconcile([running('a')], T0);
+  const waiting = t.reconcile([running('a', { status: 'idle', waitingOn: 1, requiresAttention: true, attentionReason: 'finished' })], T0 + 5000);
+  assert.equal(waiting.sessions[0].state, 'running');
+  assert.equal(waiting.changed, false);
+  assert.deepEqual(waiting.transitions, []);
+  const done = t.reconcile([completed('a', { waitingOn: 0 })], T0 + 10000);
+  assert.equal(done.sessions[0].state, 'completed');
+  assert.equal(done.transitions.length, 1);
+  assert.equal(done.transitions[0].from, 'running');
+  assert.equal(done.transitions[0].to, 'completed');
+  assert.equal(done.transitions[0].agent_id, 'a');
+});

@@ -50,6 +50,40 @@ test('priority error > completed', () => {
   assert.equal(classifyState(a({ status: 'error', requiresAttention: true, attentionReason: 'finished' })), 'error');
 });
 
-test('priority completed > running (idle+waitingOn but finished attention)', () => {
-  assert.equal(classifyState(a({ status: 'idle', waitingOn: 3, requiresAttention: true, attentionReason: 'finished' })), 'completed');
+test('running beats completed: idle + waitingOn>0 + finished attention stays running', () => {
+  assert.equal(classifyState(a({ status: 'idle', waitingOn: 3, requiresAttention: true, attentionReason: 'finished' })), 'running');
+});
+
+test('completed: idle + waitingOn=0 + finished attention', () => {
+  assert.equal(classifyState(a({ status: 'idle', waitingOn: 0, requiresAttention: true, attentionReason: 'finished' })), 'completed');
+});
+
+test('running: idle + backgroundWork runningCount fallback (no waitingOn) + finished', () => {
+  assert.equal(classifyState(a({ status: 'idle', backgroundWork: { count: 2, runningCount: 1 }, requiresAttention: true, attentionReason: 'finished' })), 'running');
+});
+
+test('running: idle + backgroundWork count fallback (no waitingOn/runningCount) + finished', () => {
+  assert.equal(classifyState(a({ status: 'idle', backgroundWork: { count: 2 }, requiresAttention: true, attentionReason: 'finished' })), 'running');
+});
+
+test('explicit waitingOn=0 beats backgroundWork (completed)', () => {
+  assert.equal(classifyState(a({ status: 'idle', waitingOn: 0, backgroundWork: { count: 2 }, requiresAttention: true, attentionReason: 'finished' })), 'completed');
+});
+
+test('idle waitingOn=0 + backgroundWork but no attention is not active', () => {
+  assert.equal(classifyState(a({ status: 'idle', waitingOn: 0, backgroundWork: { count: 2 } })), null);
+});
+
+test('priority waiting > idle+waitingOn>0', () => {
+  assert.equal(classifyState(a({ status: 'idle', waitingOn: 2, pendingPermissions: [{ id: 'p' }] })), 'waiting');
+  assert.equal(classifyState(a({ status: 'idle', waitingOn: 2, requiresAttention: true, attentionReason: 'permission' })), 'waiting');
+});
+
+test('priority error > idle+waitingOn>0', () => {
+  assert.equal(classifyState(a({ status: 'error', waitingOn: 2 })), 'error');
+  assert.equal(classifyState(a({ status: 'idle', waitingOn: 2, requiresAttention: true, attentionReason: 'error' })), 'error');
+});
+
+test('closed + waitingOn>0 is not active', () => {
+  assert.equal(classifyState(a({ status: 'closed', waitingOn: 1 })), null);
 });

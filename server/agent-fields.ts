@@ -17,6 +17,12 @@ export interface AgentLike {
   attentionReason?: string | null;
   attentionTimestamp?: string | null;
   waitingOn?: number | null;
+  /** Protocol AgentBackgroundWorkSummary; getAgentWaitingOn falls back to it on daemons without waitingOn. */
+  backgroundWork?: {
+    count?: number | null;
+    runningCount?: number | null;
+    heartbeatCount?: number | null;
+  } | null;
   pendingPermissions?: readonly unknown[] | null;
   updatedAt?: string | null;
 }
