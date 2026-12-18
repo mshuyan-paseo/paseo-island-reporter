@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, SNAPSHOT_RETRY_DELAYS_MS, TRANSITION_RETRY_MS } from '../server/reporter.ts';
+import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, SNAPSHOT_RETRY_DELAYS_MS, CONNECT_RETRY_DELAYS_MS } from '../server/reporter.ts';
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -24,6 +24,7 @@ function fakeTimers() {
     fireInterval(ms) { [...intervals.values()].filter((i) => i.ms === ms).forEach((i) => i.fn()); },
     pendingTimeouts: () => timeouts.size,
     pendingDelays: () => [...timeouts.values()].map((t) => t.ms),
+    pendingIntervals: () => [...intervals.values()].map((i) => i.ms),
   };
 }
 
@@ -41,47 +42,64 @@ function harness(initialAgents, options = {}) {
   let agents = initialAgents;
   let observer = null;
   const calls = [];
+  const logs = [];
   const timers = fakeTimers();
   let nowMs = Date.parse('2026-12-18T10:00:00Z');
   const fetchImpl = options.fetchImpl ?? (async () => ({ ok: true, status: 200 }));
   const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc' });
+  let listCalls = 0;
   const daemon = {
     api: {
       agents: {
-        list: async (options) => {
-          if (options && options.subscribe) {
+        list: async (listOpts) => {
+          if (listOpts && listOpts.subscribe) {
             return {
               entries: [], pageInfo: { hasMore: false, nextCursor: null },
               subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
             };
           }
+          listCalls += 1;
+          if (options.listFailTimes && listCalls <= options.listFailTimes) throw new Error('rpc boom');
           return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
     close: async () => {},
   };
+  let connectCalls = 0;
+  const connect = options.connect ?? (async () => {
+    connectCalls += 1;
+    if (options.connectFails && connectCalls <= options.connectFails) throw new Error('daemon not ready');
+    return daemon;
+  });
   const reporter = createReporter({
     settings,
-    log: () => {},
-    connect: async () => daemon,
+    log: (m) => logs.push(m),
+    connect,
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return fetchImpl(url, init); },
     timers,
     now: () => nowMs,
     readServerId: async () => 'srv_ABC',
   });
   return {
-    reporter, settings, timers, calls,
+    reporter, settings, timers, calls, logs, daemon,
+    connectCalls: () => connectCalls,
     setNow(ms) { nowMs = ms; },
     setAgents(a) { agents = a; },
     upsert(agent) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } }); },
     remove(agentId) { observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId } }); },
     snapshot() { observer.snapshot({ entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' }); },
+    states() { return calls.filter((c) => c.url.includes('/api/states/')); },
+    events() { return calls.filter((c) => c.url.includes('/api/events/')); },
   };
 }
 
 const running = (id) => ({ id, title: id, status: 'running', labels: {} });
 const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {} });
+const waiting = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'permission', labels: {} });
+const read = (id) => ({ id, title: id, status: 'idle', labels: {} });
+
+// --- Regression: debounce / coalesce / heartbeat / gating / filtering -------------------------
 
 test('debounced snapshot POST after change, correct slug and state count', async () => {
   const h = harness([running('a')]);
@@ -96,6 +114,7 @@ test('debounced snapshot POST after change, correct slug and state count', async
   assert.equal(snap.body.attributes.server_id, 'srv_ABC');
   assert.equal(snap.body.attributes.host_label, '公司-pc');
   assert.equal(snap.body.attributes.sessions[0].state, 'running');
+  assert.equal(h.events().length, 0);
   h.reporter.stop();
 });
 
@@ -107,9 +126,8 @@ test('multiple changes within debounce coalesce to one POST', async () => {
   assert.equal(h.timers.pendingTimeouts(), 1, 'still one pending debounce');
   h.timers.flushTimeouts();
   await tick();
-  const snaps = h.calls.filter((c) => c.url.includes('/api/states/'));
-  assert.equal(snaps.length, 1);
-  assert.equal(snaps[0].body.state, '3');
+  assert.equal(h.states().length, 1);
+  assert.equal(h.states()[0].body.state, '3');
   h.reporter.stop();
 });
 
@@ -118,36 +136,10 @@ test('heartbeat re-posts snapshot every 60s', async () => {
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
-  const before = h.calls.filter((c) => c.url.includes('/api/states/')).length;
+  const before = h.states().length;
   h.timers.fireInterval(HEARTBEAT_MS);
   await tick();
-  const after = h.calls.filter((c) => c.url.includes('/api/states/')).length;
-  assert.equal(after, before + 1, 'heartbeat adds one snapshot POST');
-  h.reporter.stop();
-});
-
-test('transition into completed posts an event', async () => {
-  const h = harness([running('a')]);
-  await h.reporter.start();
-  h.timers.flushTimeouts();
-  await tick();
-  h.upsert(completed('a'));
-  await tick();
-  const ev = h.calls.find((c) => c.url.includes('/api/events/paseo_island_transition'));
-  assert.ok(ev, 'transition event posted');
-  assert.equal(ev.body.to, 'completed');
-  assert.equal(ev.body.from, 'running');
-  assert.equal(ev.body.agent_id, 'a');
-  assert.equal(ev.body.server_id, 'srv_ABC');
-  h.reporter.stop();
-});
-
-test('first snapshot does not post historical transitions', async () => {
-  const h = harness([completed('a')]);
-  await h.reporter.start();
-  h.timers.flushTimeouts();
-  await tick();
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/events/')).length, 0);
+  assert.equal(h.states().length, before + 1, 'heartbeat adds one snapshot POST');
   h.reporter.stop();
 });
 
@@ -171,11 +163,11 @@ test('cross-host child upsert is never reported', async () => {
   h.upsert({ id: 'child', title: 'child', status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: { 'paseo.parent-agent-id': 'remote', 'paseo.parent-server-id': 'srv_other' } });
   h.timers.flushTimeouts();
   await tick();
-  const snaps = h.calls.filter((c) => c.url.includes('/api/states/'));
+  const snaps = h.states();
   const last = snaps[snaps.length - 1];
   assert.equal(last.body.state, '1', 'child not counted');
   assert.ok(!last.body.attributes.sessions.some((s) => s.id === 'child'));
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/events/')).length, 0, 'no child transition');
+  assert.equal(h.events().length, 0, 'no child transition');
   h.reporter.stop();
 });
 
@@ -187,10 +179,12 @@ test('removal updates snapshot count', async () => {
   h.remove('b');
   h.timers.flushTimeouts();
   await tick();
-  const snaps = h.calls.filter((c) => c.url.includes('/api/states/'));
+  const snaps = h.states();
   assert.equal(snaps[snaps.length - 1].body.state, '1');
   h.reporter.stop();
 });
+
+// --- Snapshot backoff (no alert token involved) ----------------------------------------------
 
 test('snapshot failure schedules a 3s retry that rebuilds the latest snapshot and resets backoff on success', async () => {
   let mode = 'fail';
@@ -198,13 +192,13 @@ test('snapshot failure schedules a 3s retry that rebuilds the latest snapshot an
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/states/')).length, 1, 'initial POST attempted');
+  assert.equal(h.states().length, 1, 'initial POST attempted');
   assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]], 'first failure schedules a 3s retry');
   mode = 'ok';
   h.setNow(Date.parse('2026-12-18T10:00:05Z'));
   h.timers.fireTimeout(SNAPSHOT_RETRY_DELAYS_MS[0]);
   await tick();
-  const snaps = h.calls.filter((c) => c.url.includes('/api/states/'));
+  const snaps = h.states();
   assert.equal(snaps.length, 2, 'retry posted a second snapshot');
   assert.equal(snaps[1].body.state, '1');
   assert.equal(snaps[1].body.attributes.sessions[0].id, 'a');
@@ -232,11 +226,11 @@ test('snapshot retries back off 3s/8s/15s then stop, leaving the heartbeat as fa
   h.timers.fireTimeout(15000);
   await tick();
   assert.deepEqual(h.timers.pendingDelays(), [], 'no fast retry after the third failure');
-  const count = h.calls.filter((c) => c.url.includes('/api/states/')).length;
+  const count = h.states().length;
   assert.equal(count, 4, 'initial POST + exactly 3 retries');
   h.timers.fireInterval(HEARTBEAT_MS);
   await tick();
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/states/')).length, count + 1, 'heartbeat still re-posts');
+  assert.equal(h.states().length, count + 1, 'heartbeat still re-posts');
   assert.deepEqual(h.timers.pendingDelays(), [], 'heartbeat failure does not restart fast retries');
   h.reporter.stop();
 });
@@ -265,88 +259,386 @@ test('new change during snapshot retry wait cancels the retry and debounces the 
   assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'old retry cancelled, normal debounce scheduled');
   h.timers.flushTimeouts();
   await tick();
-  const snaps = h.calls.filter((c) => c.url.includes('/api/states/'));
+  const snaps = h.states();
   assert.equal(snaps.length, 2);
   assert.equal(snaps[1].body.state, '2', 'debounced snapshot carries the latest sessions');
   assert.deepEqual(h.timers.pendingDelays(), []);
   h.reporter.stop();
 });
 
-test('failed transition retries once after 3s while the session stays in the same alert state', async () => {
-  let failEvents = true;
-  const h = harness([running('a')], { fetchImpl: async (url) => (url.includes('/api/events/') && failEvents ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
+// --- Scenario 1: boot first snapshot carries an empty alert_token -----------------------------
+
+test('first boot snapshot carries empty alert_token even when a session is already completed', async () => {
+  const h = harness([completed('a'), running('b')]);
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
-  h.upsert(completed('a'));
-  await tick();
-  const events = () => h.calls.filter((c) => c.url.includes('/api/events/'));
-  assert.equal(events().length, 1);
-  assert.ok(h.timers.pendingDelays().includes(TRANSITION_RETRY_MS), 'transition retry scheduled');
-  failEvents = false;
-  h.timers.fireTimeout(TRANSITION_RETRY_MS);
-  await tick();
-  assert.equal(events().length, 2, 'retried exactly once');
-  assert.equal(events()[1].body.agent_id, 'a');
-  assert.equal(events()[1].body.from, 'running');
-  assert.equal(events()[1].body.to, 'completed');
-  assert.ok(!h.timers.pendingDelays().includes(TRANSITION_RETRY_MS), 'no second transition retry');
+  assert.equal(h.states().length, 1);
+  assert.equal(h.states()[0].body.attributes.alert_token, '', 'boot never replays historical alerts');
+  assert.equal(h.states()[0].body.state, '2');
+  assert.equal(h.events().length, 0);
   h.reporter.stop();
 });
 
-test('transition retry is cancelled when the session returns to running within 3s', async () => {
-  const h = harness([running('a')], { fetchImpl: async (url) => (url.includes('/api/events/') ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
+// --- Scenario 2: alert into completed/waiting = ONE snapshot with a non-empty token -----------
+
+test('alert into completed cancels debounce and posts ONE snapshot with a non-empty alert_token; heartbeat and normal changes keep the confirmed token', async () => {
+  const h = harness([running('a')]);
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
+  assert.equal(h.states()[0].body.attributes.alert_token, '', 'boot token empty');
+  h.upsert(running('b'));
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'normal add debounced');
   h.upsert(completed('a'));
   await tick();
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/events/')).length, 1);
+  assert.equal(h.timers.pendingTimeouts(), 0, 'alert cancelled the pending debounce');
+  assert.equal(h.states().length, 2, 'exactly one immediate snapshot for the alert');
+  const alertToken = h.states()[1].body.attributes.alert_token;
+  assert.notEqual(alertToken, '', 'alert token non-empty');
+  assert.equal(h.states()[1].body.attributes.sessions.find((s) => s.id === 'a').state, 'completed');
+  assert.equal(h.events().length, 0, 'no transition event');
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states()[2].body.attributes.alert_token, alertToken, 'heartbeat re-sends the confirmed token');
+  h.upsert(running('c'));
+  h.timers.flushTimeouts();
+  await tick();
+  const last = h.states()[h.states().length - 1];
+  assert.equal(last.body.attributes.alert_token, alertToken, 'normal change keeps the confirmed token');
+  h.reporter.stop();
+});
+
+test('alert into waiting posts a single snapshot with non-empty alert_token and no event', async () => {
+  const h = harness([running('a')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  h.upsert(waiting('a'));
+  await tick();
+  assert.equal(h.states().length, 2);
+  assert.notEqual(h.states()[1].body.attributes.alert_token, '');
+  assert.equal(h.states()[1].body.attributes.sessions[0].state, 'waiting');
+  assert.equal(h.events().length, 0);
+  h.reporter.stop();
+});
+
+test('alert transition cancels the pending debounce and posts a single snapshot carrying alert_token', async () => {
+  const h = harness([running('a')]);
+  await h.reporter.start();
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'normal change debounced');
+  assert.equal(h.calls.length, 0);
+  h.upsert(completed('a'));
+  await tick();
+  assert.equal(h.timers.pendingTimeouts(), 0, 'pending debounce cancelled by the alert flush');
+  assert.equal(h.states().length, 1, 'one immediate snapshot');
+  assert.notEqual(h.states()[0].body.attributes.alert_token, '');
+  assert.equal(h.events().length, 0, 'no separate transition event');
+  h.reporter.stop();
+});
+
+test('non-alert changes (running add/remove and completed->idle read) keep the 1s debounce and the confirmed token', async () => {
+  const h = harness([running('a')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 1);
+  h.upsert(running('b'));
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS]);
+  assert.equal(h.states().length, 1);
+  h.remove('b');
+  assert.equal(h.timers.pendingTimeouts(), 1);
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 2);
+  assert.equal(h.states()[1].body.state, '1');
+  h.upsert(completed('a'));
+  await tick();
+  assert.equal(h.states().length, 3, 'alert flushes immediately');
+  const alertToken = h.states()[2].body.attributes.alert_token;
+  assert.notEqual(alertToken, '');
+  h.upsert(read('a'));
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'completed->idle read debounces, no alert');
+  assert.equal(h.states().length, 3);
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 4);
+  assert.equal(h.states()[3].body.state, '0', 'read session leaves the snapshot');
+  assert.equal(h.states()[3].body.attributes.alert_token, alertToken, 'read keeps the confirmed token (dedup-safe)');
+  assert.equal(h.events().length, 0);
+  h.reporter.stop();
+});
+
+// --- Scenario 3: failed alert snapshot backs off keeping the same token, confirms on success ---
+
+test('failed alert snapshot backs off 3s/8s/15s keeping the same alert_token while the session stays, confirms on success', async () => {
+  let mode = 'ok';
+  const h = harness([running('a')], { fetchImpl: async () => (mode === 'fail' ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 1, 'boot snapshot ok');
+  mode = 'fail';
+  h.upsert(completed('a'));
+  await tick();
+  const alertToken = h.states()[1].body.attributes.alert_token;
+  assert.notEqual(alertToken, '');
+  assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]], 'alert failure schedules 3s retry');
+  h.timers.fireTimeout(SNAPSHOT_RETRY_DELAYS_MS[0]);
+  await tick();
+  assert.equal(h.states()[2].body.attributes.alert_token, alertToken, '3s retry keeps the same token');
+  assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[1]], 'still failing -> 8s');
+  h.timers.fireTimeout(SNAPSHOT_RETRY_DELAYS_MS[1]);
+  await tick();
+  assert.equal(h.states()[3].body.attributes.alert_token, alertToken, '8s retry keeps the same token');
+  assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[2]], '-> 15s');
+  mode = 'ok';
+  h.timers.fireTimeout(SNAPSHOT_RETRY_DELAYS_MS[2]);
+  await tick();
+  assert.equal(h.states()[4].body.attributes.alert_token, alertToken, '15s retry keeps the same token and succeeds');
+  assert.deepEqual(h.timers.pendingDelays(), [], 'no retry after success');
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states()[5].body.attributes.alert_token, alertToken, 'confirmed token retained on heartbeat');
+  assert.equal(h.events().length, 0);
+  h.reporter.stop();
+});
+
+// --- Scenario 4: recovery/read during backoff rolls the token back to the confirmed one --------
+
+test('failed alert then session viewed during backoff rolls alert_token back to the confirmed empty token (no late vibration)', async () => {
+  let mode = 'ok';
+  const h = harness([running('a')], { fetchImpl: async () => (mode === 'fail' ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  mode = 'fail';
+  h.upsert(completed('a'));
+  await tick();
+  assert.notEqual(h.states()[1].body.attributes.alert_token, '');
+  assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]]);
+  h.upsert(read('a'));
+  await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'retry cancelled, normal debounce scheduled');
+  mode = 'ok';
+  h.timers.flushTimeouts();
+  await tick();
+  const last = h.states()[h.states().length - 1];
+  assert.equal(last.body.attributes.alert_token, '', 'token rolled back to confirmed empty string');
+  assert.equal(last.body.state, '0', 'read session left the snapshot');
+  assert.equal(h.events().length, 0);
+  h.reporter.stop();
+});
+
+test('failed alert then recovery to running during backoff rolls alert_token back to the confirmed empty token', async () => {
+  let mode = 'ok';
+  const h = harness([running('a')], { fetchImpl: async () => (mode === 'fail' ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  mode = 'fail';
+  h.upsert(completed('a'));
+  await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]]);
   h.upsert(running('a'));
   await tick();
-  h.timers.fireTimeout(TRANSITION_RETRY_MS);
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'recovery cancels the alert retry');
+  mode = 'ok';
+  h.timers.flushTimeouts();
   await tick();
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/events/')).length, 1, 'no stale transition re-post after recovery');
+  const last = h.states()[h.states().length - 1];
+  assert.equal(last.body.attributes.alert_token, '', 'recovered session never gets a late unconfirmed token');
+  assert.equal(last.body.attributes.sessions[0].state, 'running');
+  assert.equal(h.events().length, 0);
   h.reporter.stop();
 });
 
-test('transition retry is cancelled when the session is already read and leaves the snapshot', async () => {
-  const h = harness([running('a')], { fetchImpl: async (url) => (url.includes('/api/events/') ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
+test('failed alert after a prior confirmed alert rolls back to that prior confirmed token on read', async () => {
+  let mode = 'ok';
+  const h = harness([running('a')], { fetchImpl: async () => (mode === 'fail' ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
   h.upsert(completed('a'));
   await tick();
-  h.upsert({ id: 'a', title: 'a', status: 'idle', labels: {} });
+  const t1 = h.states()[1].body.attributes.alert_token;
+  assert.notEqual(t1, '');
+  h.upsert(running('a'));
+  h.timers.flushTimeouts();
   await tick();
-  h.timers.fireTimeout(TRANSITION_RETRY_MS);
+  assert.equal(h.states()[2].body.attributes.alert_token, t1, 'normal change keeps the confirmed token');
+  mode = 'fail';
+  h.upsert(completed('a'));
   await tick();
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/events/')).length, 1, 'no late alert for an already-read session');
+  const t2 = h.states()[3].body.attributes.alert_token;
+  assert.notEqual(t2, '');
+  assert.notEqual(t2, t1);
+  assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]]);
+  h.upsert(read('a'));
+  await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS]);
+  mode = 'ok';
+  h.timers.flushTimeouts();
+  await tick();
+  const last = h.states()[h.states().length - 1];
+  assert.equal(last.body.attributes.alert_token, t1, 'rolled back to the prior confirmed token, not the unconfirmed new one');
+  assert.equal(h.events().length, 0);
   h.reporter.stop();
 });
 
-test('transition retry fires at most once even when it fails again', async () => {
-  const h = harness([running('a')], { fetchImpl: async (url) => (url.includes('/api/events/') ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
+// --- Scenario 5: single-flight ordering -------------------------------------------------------
+
+test('single-flight: a new alert during an in-flight POST does not issue a concurrent POST and is re-sent after it settles, preserving the new unconfirmed token', async () => {
+  let resolveFirst;
+  const firstGate = new Promise((r) => { resolveFirst = r; });
+  let statePosts = 0;
+  const h = harness([running('a')], {
+    fetchImpl: async (url) => {
+      if (url.includes('/api/states/')) { statePosts += 1; if (statePosts === 1) await firstGate; }
+      return { ok: true, status: 200 };
+    },
+  });
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
+  assert.equal(h.states().length, 1, 'POST#1 in flight');
+  assert.equal(h.states()[0].body.attributes.alert_token, '', 'boot snapshot token empty');
   h.upsert(completed('a'));
   await tick();
-  h.timers.fireTimeout(TRANSITION_RETRY_MS);
+  assert.equal(h.states().length, 1, 'no concurrent second POST while first in flight');
+  assert.equal(h.timers.pendingTimeouts(), 0, 'alert cancelled debounce; single-flight holds the re-send');
+  resolveFirst();
   await tick();
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/events/')).length, 2, 'initial + single retry');
-  assert.ok(!h.timers.pendingDelays().includes(TRANSITION_RETRY_MS), 'no further retry after allowRetry=false');
+  await tick();
+  assert.equal(h.states().length, 2, 'dirty re-send issued immediately after the first POST settled');
+  const secondToken = h.states()[1].body.attributes.alert_token;
+  assert.notEqual(secondToken, '', 'new alert token preserved (not wiped by the older success)');
+  assert.equal(h.states()[1].body.attributes.sessions[0].state, 'completed');
+  assert.equal(h.events().length, 0, 'zero event requests');
   h.reporter.stop();
 });
 
-test('stop clears all snapshot and transition retry timers', async () => {
+test('single-flight: a normal change during an in-flight POST does not issue a concurrent POST', async () => {
+  let resolveFirst;
+  const gate = new Promise((r) => { resolveFirst = r; });
+  let statePosts = 0;
+  const h = harness([running('a')], {
+    fetchImpl: async (url) => {
+      if (url.includes('/api/states/')) { statePosts += 1; if (statePosts === 1) await gate; }
+      return { ok: true, status: 200 };
+    },
+  });
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 1, 'POST#1 in flight');
+  h.upsert(running('b'));
+  await tick();
+  assert.equal(h.states().length, 1, 'no concurrent POST during flight');
+  resolveFirst();
+  await tick();
+  await tick();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 2);
+  assert.equal(h.states()[1].body.state, '2', 'latest state re-sent after the first POST settled');
+  assert.equal(h.events().length, 0);
+  h.reporter.stop();
+});
+
+// --- Scenario 6: startup connect bounded backoff reconnect ------------------------------------
+
+test('startup connect failure backs off 2s/5s/10s then reconnects, completes fullList and starts heartbeat', async () => {
+  const h = harness([running('a')], { connectFails: 3 });
+  await h.reporter.start();
+  assert.deepEqual(h.timers.pendingDelays(), [CONNECT_RETRY_DELAYS_MS[0]], 'first failure schedules a 2s connect retry');
+  assert.equal(h.states().length, 0, 'nothing posted while disconnected');
+  assert.equal(h.timers.pendingIntervals().length, 0, 'no heartbeat while disconnected');
+  h.timers.fireTimeout(CONNECT_RETRY_DELAYS_MS[0]);
+  await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [CONNECT_RETRY_DELAYS_MS[1]], 'second failure -> 5s');
+  h.timers.fireTimeout(CONNECT_RETRY_DELAYS_MS[1]);
+  await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [CONNECT_RETRY_DELAYS_MS[2]], 'third failure -> 10s');
+  h.timers.fireTimeout(CONNECT_RETRY_DELAYS_MS[2]);
+  await tick();
+  assert.equal(h.connectCalls(), 4, 'fourth connect succeeds');
+  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'fullList change debounced after reconnect');
+  assert.ok(h.timers.pendingIntervals().includes(HEARTBEAT_MS), 'heartbeat started after reconnect');
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 1, 'snapshot posted after reconnect');
+  assert.equal(h.states()[0].body.attributes.alert_token, '', 'first snapshot after boot carries empty token');
+  const before = h.states().length;
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states().length, before + 1, 'heartbeat runs after successful reconnect');
+  assert.equal(h.events().length, 0);
+  h.reporter.stop();
+});
+
+test('startup connect keeps retrying at the 30s cap and stop clears the pending connect retry', async () => {
+  const h = harness([running('a')], { connectFails: 99 });
+  await h.reporter.start();
+  assert.deepEqual(h.timers.pendingDelays(), [2000]);
+  h.timers.fireTimeout(2000); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [5000]);
+  h.timers.fireTimeout(5000); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [10000]);
+  h.timers.fireTimeout(10000); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [30000]);
+  h.timers.fireTimeout(30000); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [30000], 'capped at 30s');
+  h.timers.fireTimeout(30000); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [30000], 'still capped at 30s');
+  h.reporter.stop();
+  assert.equal(h.timers.pendingTimeouts(), 0, 'stop clears the pending connect retry');
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.connectCalls(), 6, 'no further connect attempt after stop');
+  assert.equal(h.states().length, 0);
+});
+
+// --- Scenario 7: fullList RPC error is caught and does not block heartbeat / subscription ------
+
+test('fullList RPC error is caught, logged, and does not block heartbeat or subscription rebuild', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const h = harness([running('a')], { listFailTimes: 1 });
+    await h.reporter.start();
+    await tick();
+    assert.ok(h.logs.some((m) => m.includes('Full list failed')), 'failure logged without sensitive detail');
+    assert.ok(h.timers.pendingIntervals().includes(HEARTBEAT_MS), 'heartbeat still established');
+    h.timers.fireInterval(HEARTBEAT_MS);
+    await tick();
+    assert.equal(h.states().length, 1, 'heartbeat posted despite the fullList failure');
+    h.snapshot();
+    await tick();
+    h.timers.flushTimeouts();
+    await tick();
+    const last = h.states()[h.states().length - 1];
+    assert.equal(last.body.state, '1', 'subscription snapshot rebuilt sessions after the transient failure');
+    assert.equal(h.events().length, 0);
+    h.reporter.stop();
+    await tick();
+    assert.equal(unhandled.length, 0, 'no uncaught rejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+// --- stop hygiene -----------------------------------------------------------------------------
+
+test('stop clears pending snapshot retry and issues no POST afterwards', async () => {
   const h = harness([running('a')], { fetchImpl: async () => ({ ok: false, status: 500 }) });
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
   h.upsert(completed('a'));
   await tick();
-  assert.deepEqual(h.timers.pendingDelays().sort((x, y) => x - y), [TRANSITION_RETRY_MS, SNAPSHOT_RETRY_DELAYS_MS[0]], 'both retry kinds pending before stop');
+  assert.ok(h.timers.pendingTimeouts() > 0, 'snapshot retry pending before stop');
   const before = h.calls.length;
   h.reporter.stop();
   assert.equal(h.timers.pendingTimeouts(), 0, 'no pending timers after stop');
@@ -355,137 +647,19 @@ test('stop clears all snapshot and transition retry timers', async () => {
   assert.equal(h.calls.length, before, 'no POST after stop');
 });
 
-test('alert transition cancels the pending debounce and posts the snapshot before the transition event', async () => {
-  let resolveSnapshot;
-  const snapshotGate = new Promise((r) => { resolveSnapshot = r; });
-  const h = harness([running('a')], {
-    fetchImpl: async (url) => {
-      if (url.includes('/api/states/')) { await snapshotGate; }
-      return { ok: true, status: 200 };
-    },
-  });
-  await h.reporter.start();
-  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'normal change is debounced');
-  assert.equal(h.calls.length, 0, 'nothing posted before the alert');
-  h.upsert(completed('a'));
-  await tick();
-  const snaps = () => h.calls.filter((c) => c.url.includes('/api/states/'));
-  const events = () => h.calls.filter((c) => c.url.includes('/api/events/'));
-  assert.equal(h.timers.pendingTimeouts(), 0, 'pending debounce cancelled by the alert flush');
-  assert.equal(snaps().length, 1, 'snapshot POST issued immediately');
-  assert.equal(events().length, 0, 'transition waits for the in-flight snapshot');
-  resolveSnapshot();
-  await tick();
-  assert.equal(snaps().length, 1, 'no extra snapshot');
-  assert.equal(events().length, 1, 'transition posted right after the snapshot resolves');
-  assert.equal(events()[0].body.to, 'completed');
-  assert.ok(h.calls[0].url.includes('/api/states/'), 'snapshot recorded before the transition');
-  assert.ok(h.calls[1].url.includes('/api/events/'));
-  h.reporter.stop();
-});
+// --- Whole-lifecycle zero-event guarantee -----------------------------------------------------
 
-test('non-alert changes (running add/remove and completed->idle read) keep the 1s debounce', async () => {
+test('full lifecycle never issues any /api/events/ request', async () => {
   const h = harness([running('a')]);
   await h.reporter.start();
-  h.timers.flushTimeouts();
-  await tick();
-  const snaps = () => h.calls.filter((c) => c.url.includes('/api/states/'));
-  const events = () => h.calls.filter((c) => c.url.includes('/api/events/'));
-  assert.equal(snaps().length, 1);
-  h.upsert(running('b'));
-  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'running add debounces');
-  assert.equal(snaps().length, 1, 'no POST before flush');
-  h.remove('b');
-  assert.equal(h.timers.pendingTimeouts(), 1, 'running remove coalesces into the same debounce');
-  assert.equal(snaps().length, 1);
-  h.timers.flushTimeouts();
-  await tick();
-  assert.equal(snaps().length, 2);
-  assert.equal(snaps()[1].body.state, '1');
-  assert.equal(events().length, 0, 'no alert transition for running changes');
-  h.upsert(completed('a'));
-  await tick();
-  assert.equal(snaps().length, 3, 'alert flushes immediately');
-  assert.equal(events().length, 1);
-  h.upsert({ id: 'a', title: 'a', status: 'idle', labels: {} });
-  assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'completed->idle read debounces, no alert');
-  assert.equal(snaps().length, 3, 'no immediate POST for the read');
-  assert.equal(events().length, 1);
-  h.timers.flushTimeouts();
-  await tick();
-  assert.equal(snaps().length, 4);
-  assert.equal(snaps()[3].body.state, '0', 'read session leaves the snapshot');
-  h.reporter.stop();
-});
-
-test('stale transition is skipped when the session returns to running while the snapshot is in flight', async () => {
-  let resolveSnapshot;
-  const snapshotGate = new Promise((r) => { resolveSnapshot = r; });
-  const h = harness([running('a')], {
-    fetchImpl: async (url) => {
-      if (url.includes('/api/states/')) { await snapshotGate; }
-      return { ok: true, status: 200 };
-    },
-  });
-  await h.reporter.start();
-  h.upsert(completed('a'));
-  await tick();
-  const events = () => h.calls.filter((c) => c.url.includes('/api/events/'));
-  assert.equal(h.calls.filter((c) => c.url.includes('/api/states/')).length, 1, 'immediate snapshot in flight');
-  assert.equal(events().length, 0);
-  h.upsert(running('a'));
-  await tick();
-  assert.equal(events().length, 0, 'still no transition while snapshot unresolved');
-  resolveSnapshot();
-  await tick();
-  assert.equal(events().length, 0, 'recovered session never gets the stale completed alert');
-  h.reporter.stop();
-});
-
-test('stale transition is skipped when the session is read while the snapshot is in flight', async () => {
-  let resolveSnapshot;
-  const snapshotGate = new Promise((r) => { resolveSnapshot = r; });
-  const h = harness([running('a')], {
-    fetchImpl: async (url) => {
-      if (url.includes('/api/states/')) { await snapshotGate; }
-      return { ok: true, status: 200 };
-    },
-  });
-  await h.reporter.start();
-  h.upsert(completed('a'));
-  await tick();
-  const events = () => h.calls.filter((c) => c.url.includes('/api/events/'));
-  assert.equal(events().length, 0);
-  h.upsert({ id: 'a', title: 'a', status: 'idle', labels: {} });
-  await tick();
-  resolveSnapshot();
-  await tick();
-  assert.equal(events().length, 0, 'already-read session never gets the stale completed alert');
-  h.reporter.stop();
-});
-
-test('failed immediate snapshot backs off 3s while the transition still posts and retries in parallel', async () => {
-  let mode = 'fail';
-  const h = harness([running('a')], { fetchImpl: async () => (mode === 'fail' ? { ok: false, status: 500 } : { ok: true, status: 200 }) });
-  await h.reporter.start();
-  h.timers.flushTimeouts();
-  await tick();
-  const snaps = () => h.calls.filter((c) => c.url.includes('/api/states/'));
-  const events = () => h.calls.filter((c) => c.url.includes('/api/events/'));
-  assert.equal(snaps().length, 1, 'initial snapshot attempted');
-  assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]], 'initial failure schedules a 3s snapshot retry');
-  h.upsert(completed('a'));
-  await tick();
-  assert.equal(snaps().length, 2, 'alert flush issues an immediate snapshot');
-  assert.equal(events().length, 1, 'transition still posted after the failed snapshot');
-  assert.deepEqual(h.timers.pendingDelays().sort((x, y) => x - y), [SNAPSHOT_RETRY_DELAYS_MS[0], TRANSITION_RETRY_MS], 'snapshot backoff and same-state transition retry pending in parallel');
-  mode = 'ok';
-  h.timers.fireTimeout(SNAPSHOT_RETRY_DELAYS_MS[0]);
-  await tick();
-  assert.equal(snaps().length, 3, 'snapshot retry re-sends the latest state');
-  assert.equal(snaps()[2].body.attributes.sessions[0].state, 'completed');
-  assert.equal(events().length, 2, 'transition retried once');
-  assert.equal(events()[1].body.to, 'completed');
-  assert.deepEqual(h.timers.pendingDelays(), [], 'no further retries after recovery');
+  h.timers.flushTimeouts(); await tick();
+  h.upsert(completed('a')); await tick();
+  h.timers.fireInterval(HEARTBEAT_MS); await tick();
+  h.upsert(running('a')); h.timers.flushTimeouts(); await tick();
+  h.upsert(waiting('a')); await tick();
+  h.upsert({ id: 'a', title: 'a', status: 'error', labels: {} }); await tick();
+  h.remove('a'); h.timers.flushTimeouts(); await tick();
+  assert.equal(h.events().length, 0, 'zero event requests across the whole lifecycle');
+  assert.ok(h.states().length > 0);
   h.reporter.stop();
 });

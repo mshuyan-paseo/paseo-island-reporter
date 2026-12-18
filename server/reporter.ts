@@ -4,12 +4,12 @@ import { join } from "node:path";
 import type { PluginSettings } from "@getpaseo/plugin/server";
 import type { OwnedSubscription, PaseoAgentListResult } from "@getpaseo/client";
 import { reporterSettings } from "../shared/settings.ts";
-import type { IslandSession } from "../shared/types.ts";
+import type { IslandSession, IslandState } from "../shared/types.ts";
 import type { AgentLike } from "./agent-fields.ts";
 import { connectLocalDaemon, paseoHome, type LocalDaemon } from "./daemon.ts";
-import { buildSnapshotAttributes, buildTransitionPayload } from "./payload.ts";
+import { buildSnapshotAttributes } from "./payload.ts";
 import { hostSlug } from "./slug.ts";
-import { SessionTracker, type Transition } from "./transitions.ts";
+import { SessionTracker } from "./transitions.ts";
 
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
@@ -17,7 +17,7 @@ export const DEBOUNCE_MS = 1000;
 export const HEARTBEAT_MS = 60_000;
 const FALLBACK_TICK_MS = 45_000;
 export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
-export const TRANSITION_RETRY_MS = 3_000;
+export const CONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
 
 type TimerFns = {
   setTimeout: (fn: () => void, ms: number) => unknown;
@@ -82,13 +82,28 @@ export function createReporter(deps: ReporterDeps) {
   let debounceTimer: unknown = null;
   let snapshotRetryTimer: unknown = null;
   let snapshotRetryAttempt = 0;
-  const transitionRetryTimers = new Set<unknown>();
+  let connectRetryTimer: unknown = null;
+  let connectAttempt = 0;
   let heartbeatTimer: unknown = null;
   let tickTimer: unknown = null;
   let nextResubAt = 0;
   let resubDelay = 5000;
   let warnedDisabled = false;
   let stopController: AbortController | null = null;
+
+  // Single-request atomic alert state machine. The alert token rides inside the snapshot's
+  // attributes (ONE HTTPS request), so HA never sees a separate transition event that could
+  // straddle its debounce window and double-push. activeAlertToken is the newest intended token;
+  // confirmedAlertToken is the last token HA acknowledged, so re-sending it is dedup-safe.
+  let alertSeq = 0;
+  let activeAlertToken = "";
+  let confirmedAlertToken = "";
+  const pendingAlertSources = new Map<string, IslandState>();
+  // Single-flight: at most one snapshot POST in flight. A change arriving mid-flight only marks
+  // dirty and is re-sent right after the current POST settles, so a later snapshot can never
+  // overtake an earlier one (no out-of-order overwrite).
+  let snapshotInFlight = false;
+  let snapshotDirty = false;
 
   const base = () => config.haUrl.replace(/\/+$/, "");
   const canReport = () => !stopped && config.enabled && !!base() && !!config.haToken && !!serverId;
@@ -113,19 +128,53 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
+  // Drop pending alert sources whose session no longer sits in the recorded target state (viewed
+  // or recovered). When none remain, roll the active token back to the last confirmed one so a
+  // late retry after a failed alert never re-vibrates for an already-read/recovered session.
+  function prunePendingAlerts(): void {
+    for (const [id, state] of [...pendingAlertSources]) {
+      const session = currentSessions.find((s) => s.id === id);
+      if (!session || session.state !== state) pendingAlertSources.delete(id);
+    }
+    if (pendingAlertSources.size === 0 && activeAlertToken !== confirmedAlertToken) {
+      activeAlertToken = confirmedAlertToken;
+    }
+  }
+
   async function postSnapshot(): Promise<void> {
     if (!canReport()) return;
+    if (snapshotInFlight) {
+      snapshotDirty = true;
+      return;
+    }
     clearSnapshotRetry();
-    const attributes = buildSnapshotAttributes(serverId, config.hostLabel, currentSessions, new Date(now()).toISOString());
-    const ok = await postJson(`/api/states/sensor.paseo_island_${slug}`, { state: String(currentSessions.length), attributes });
+    snapshotInFlight = true;
+    snapshotDirty = false;
+    const sentToken = activeAlertToken;
+    let ok = false;
+    try {
+      const attributes = buildSnapshotAttributes(serverId, config.hostLabel, currentSessions, new Date(now()).toISOString(), sentToken);
+      ok = await postJson(`/api/states/sensor.paseo_island_${slug}`, { state: String(currentSessions.length), attributes });
+    } finally {
+      snapshotInFlight = false;
+    }
     if (ok) {
       snapshotRetryAttempt = 0;
-      clearSnapshotRetry();
+      if (sentToken) confirmedAlertToken = sentToken;
+      // Only clear the sources when this success carries the newest token; an older in-flight
+      // success must not wipe a newer unconfirmed token queued while it was in flight.
+      if (sentToken === activeAlertToken) pendingAlertSources.clear();
+      if (pendingAlertSources.size === 0) activeAlertToken = confirmedAlertToken;
+    }
+    if (stopped || !canReport()) return;
+    if (snapshotDirty) {
+      snapshotDirty = false;
+      void postSnapshot();
       return;
     }
     // Fast bounded backoff; each retry re-reads currentSessions so a stale snapshot is never re-sent.
     // After the last attempt the 60s heartbeat remains the fallback.
-    if (!stopped && canReport() && debounceTimer === null && snapshotRetryTimer === null && snapshotRetryAttempt < SNAPSHOT_RETRY_DELAYS_MS.length) {
+    if (!ok && debounceTimer === null && snapshotRetryTimer === null && snapshotRetryAttempt < SNAPSHOT_RETRY_DELAYS_MS.length) {
       const delay = SNAPSHOT_RETRY_DELAYS_MS[snapshotRetryAttempt++];
       snapshotRetryTimer = timers.setTimeout(() => {
         snapshotRetryTimer = null;
@@ -141,19 +190,10 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
-  async function postTransition(t: Transition, allowRetry = true): Promise<void> {
-    if (!canReport()) return;
-    const ok = await postJson("/api/events/paseo_island_transition", buildTransitionPayload(serverId, config.hostLabel, t));
-    if (!ok && allowRetry && !stopped && canReport()) {
-      // One same-state retry: only re-send if the session is still in the exact target state,
-      // so a recovered/already-read session never gets a late duplicate alert.
-      const handle = timers.setTimeout(() => {
-        transitionRetryTimers.delete(handle);
-        if (stopped || !canReport()) return;
-        if (!currentSessions.some((s) => s.id === t.agent_id && s.state === t.to)) return;
-        void postTransition(t, false);
-      }, TRANSITION_RETRY_MS);
-      transitionRetryTimers.add(handle);
+  function clearConnectRetry(): void {
+    if (connectRetryTimer !== null) {
+      timers.clearTimeout(connectRetryTimer);
+      connectRetryTimer = null;
     }
   }
 
@@ -167,24 +207,16 @@ export function createReporter(deps: ReporterDeps) {
     }, DEBOUNCE_MS);
   }
 
-  // Alert transitions (into waiting/error/completed) must reach HA on the same tick as a
-  // fresh snapshot: cancel any pending debounce/backoff, POST the snapshot first, and only
-  // then fire the transition events. Re-check each transition against the live sessions so a
-  // session that was viewed or recovered while the snapshot was in flight never gets a late alert.
-  async function flushWithTransitions(transitions: readonly Transition[]): Promise<void> {
+  // Alert transitions (into waiting/error/completed) ride the snapshot's alert_token in ONE atomic
+  // request: cancel any pending debounce/backoff and POST the freshest snapshot immediately.
+  function flushImmediately(): void {
     if (debounceTimer !== null) {
       timers.clearTimeout(debounceTimer);
       debounceTimer = null;
     }
     clearSnapshotRetry();
     snapshotRetryAttempt = 0;
-    await postSnapshot();
-    if (stopped || !canReport()) return;
-    for (const t of transitions) {
-      if (currentSessions.some((s) => s.id === t.agent_id && s.state === t.to)) {
-        void postTransition(t);
-      }
-    }
+    void postSnapshot();
   }
 
   function recompute(): void {
@@ -192,9 +224,13 @@ export function createReporter(deps: ReporterDeps) {
     const result = tracker.reconcile([...agents.values()], now());
     currentSessions = result.sessions;
     if (result.transitions.length > 0) {
-      void flushWithTransitions(result.transitions);
-    } else if (result.changed) {
-      scheduleSnapshot();
+      for (const t of result.transitions) pendingAlertSources.set(t.agent_id, t.to);
+      activeAlertToken = `${now()}-${++alertSeq}`;
+      prunePendingAlerts();
+      flushImmediately();
+    } else {
+      prunePendingAlerts();
+      if (result.changed) scheduleSnapshot();
     }
     if (!canReport() && !warnedDisabled) {
       warnedDisabled = true;
@@ -205,28 +241,34 @@ export function createReporter(deps: ReporterDeps) {
 
   async function fullList(): Promise<void> {
     if (!daemon || stopped) return;
-    const collected = new Map<string, AgentLike>();
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    for (let page = 0; page < MAX_PAGES; page += 1) {
-      if (stopped) return;
-      if (cursor !== undefined) seen.add(cursor);
-      const result = await daemon.api.agents.list({
-        page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
-        filter: { includeBackground: true },
-      });
-      for (const entry of result.entries) {
-        const agent = entryAgent(entry);
-        if (agent) collected.set(agent.id, agent);
+    try {
+      const collected = new Map<string, AgentLike>();
+      const seen = new Set<string>();
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_PAGES; page += 1) {
+        if (stopped) return;
+        if (cursor !== undefined) seen.add(cursor);
+        const result = await daemon.api.agents.list({
+          page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+          filter: { includeBackground: true },
+        });
+        for (const entry of result.entries) {
+          const agent = entryAgent(entry);
+          if (agent) collected.set(agent.id, agent);
+        }
+        const next = result.pageInfo.nextCursor;
+        if (!result.pageInfo.hasMore || !next || seen.has(next)) break;
+        cursor = next;
       }
-      const next = result.pageInfo.nextCursor;
-      if (!result.pageInfo.hasMore || !next || seen.has(next)) break;
-      cursor = next;
+      if (stopped) return;
+      agents.clear();
+      for (const [id, agent] of collected) agents.set(id, agent);
+      recompute();
+    } catch (err) {
+      // A transient RPC error must not become an uncaught rejection or block the heartbeat /
+      // subscription rebuild; log only the error name (no sensitive detail).
+      log(`Full list failed: ${(err as Error)?.name ?? "error"}`);
     }
-    if (stopped) return;
-    agents.clear();
-    for (const [id, agent] of collected) agents.set(id, agent);
-    recompute();
   }
 
   function applyUpdate(message: { type?: string; payload?: unknown }): void {
@@ -292,16 +334,24 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
-  async function start(): Promise<void> {
-    serverId = await readServerId();
-    slug = serverId ? hostSlug(serverId) : "";
-    await readConfig();
+  // Bounded backoff reconnect: a failed first connect must not leave the plugin nominally running
+  // but silently deaf (no heartbeat, no subscription). Keep retrying 2s/5s/10s/30s (capped) until
+  // connect succeeds or stop() is called.
+  async function attemptConnect(): Promise<void> {
+    if (stopped) return;
     const controller = new AbortController();
     stopController = controller;
     try {
       daemon = await connect(controller.signal);
     } catch (err) {
       log(`Daemon connect failed: ${(err as Error)?.name ?? "error"}`);
+      if (!stopped) {
+        const delay = CONNECT_RETRY_DELAYS_MS[Math.min(connectAttempt++, CONNECT_RETRY_DELAYS_MS.length - 1)];
+        connectRetryTimer = timers.setTimeout(() => {
+          connectRetryTimer = null;
+          void attemptConnect();
+        }, delay);
+      }
       return;
     }
     if (stopped) {
@@ -309,15 +359,27 @@ export function createReporter(deps: ReporterDeps) {
       daemon = null;
       return;
     }
+    connectAttempt = 0;
     await fullList();
     await subscribeDirectory();
-    heartbeatTimer = timers.setInterval(() => void postSnapshot(), HEARTBEAT_MS);
-    tickTimer = timers.setInterval(() => {
-      if (stopped || subHealthy) return;
-      void fullList();
-      if (now() >= nextResubAt) void subscribeDirectory();
-    }, FALLBACK_TICK_MS);
+    if (!stopped && heartbeatTimer === null) {
+      heartbeatTimer = timers.setInterval(() => void postSnapshot(), HEARTBEAT_MS);
+    }
+    if (!stopped && tickTimer === null) {
+      tickTimer = timers.setInterval(() => {
+        if (stopped || subHealthy) return;
+        void fullList();
+        if (now() >= nextResubAt) void subscribeDirectory();
+      }, FALLBACK_TICK_MS);
+    }
     log(`Reporter started; server=${serverId || "unknown"} slug=${slug || "none"} sessions=${currentSessions.length}`);
+  }
+
+  async function start(): Promise<void> {
+    serverId = await readServerId();
+    slug = serverId ? hostSlug(serverId) : "";
+    await readConfig();
+    await attemptConnect();
   }
 
   const removeSettingsListener = settings.subscribe(() => {
@@ -329,13 +391,13 @@ export function createReporter(deps: ReporterDeps) {
   function stop(): void {
     stopped = true;
     removeSettingsListener();
+    clearConnectRetry();
     clearSnapshotRetry();
-    for (const h of transitionRetryTimers) timers.clearTimeout(h);
-    transitionRetryTimers.clear();
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);
     if (heartbeatTimer !== null) timers.clearInterval(heartbeatTimer);
     if (tickTimer !== null) timers.clearInterval(tickTimer);
     debounceTimer = heartbeatTimer = tickTimer = null;
+    snapshotDirty = false;
     observerCleanup?.();
     observerCleanup = null;
     void subscription?.release().catch(() => {});
