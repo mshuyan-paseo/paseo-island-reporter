@@ -16,6 +16,8 @@ const MAX_PAGES = 50;
 export const DEBOUNCE_MS = 1000;
 export const HEARTBEAT_MS = 60_000;
 const FALLBACK_TICK_MS = 45_000;
+export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
+export const TRANSITION_RETRY_MS = 3_000;
 
 type TimerFns = {
   setTimeout: (fn: () => void, ms: number) => unknown;
@@ -78,6 +80,9 @@ export function createReporter(deps: ReporterDeps) {
   let config: Config = { enabled: true, haUrl: "", haToken: "", hostLabel: "" };
   let currentSessions: IslandSession[] = [];
   let debounceTimer: unknown = null;
+  let snapshotRetryTimer: unknown = null;
+  let snapshotRetryAttempt = 0;
+  const transitionRetryTimers = new Set<unknown>();
   let heartbeatTimer: unknown = null;
   let tickTimer: unknown = null;
   let nextResubAt = 0;
@@ -110,16 +115,51 @@ export function createReporter(deps: ReporterDeps) {
 
   async function postSnapshot(): Promise<void> {
     if (!canReport()) return;
+    clearSnapshotRetry();
     const attributes = buildSnapshotAttributes(serverId, config.hostLabel, currentSessions, new Date(now()).toISOString());
-    await postJson(`/api/states/sensor.paseo_island_${slug}`, { state: String(currentSessions.length), attributes });
+    const ok = await postJson(`/api/states/sensor.paseo_island_${slug}`, { state: String(currentSessions.length), attributes });
+    if (ok) {
+      snapshotRetryAttempt = 0;
+      clearSnapshotRetry();
+      return;
+    }
+    // Fast bounded backoff; each retry re-reads currentSessions so a stale snapshot is never re-sent.
+    // After the last attempt the 60s heartbeat remains the fallback.
+    if (!stopped && canReport() && debounceTimer === null && snapshotRetryTimer === null && snapshotRetryAttempt < SNAPSHOT_RETRY_DELAYS_MS.length) {
+      const delay = SNAPSHOT_RETRY_DELAYS_MS[snapshotRetryAttempt++];
+      snapshotRetryTimer = timers.setTimeout(() => {
+        snapshotRetryTimer = null;
+        void postSnapshot();
+      }, delay);
+    }
   }
 
-  async function postTransition(t: Transition): Promise<void> {
+  function clearSnapshotRetry(): void {
+    if (snapshotRetryTimer !== null) {
+      timers.clearTimeout(snapshotRetryTimer);
+      snapshotRetryTimer = null;
+    }
+  }
+
+  async function postTransition(t: Transition, allowRetry = true): Promise<void> {
     if (!canReport()) return;
-    await postJson("/api/events/paseo_island_transition", buildTransitionPayload(serverId, config.hostLabel, t));
+    const ok = await postJson("/api/events/paseo_island_transition", buildTransitionPayload(serverId, config.hostLabel, t));
+    if (!ok && allowRetry && !stopped && canReport()) {
+      // One same-state retry: only re-send if the session is still in the exact target state,
+      // so a recovered/already-read session never gets a late duplicate alert.
+      const handle = timers.setTimeout(() => {
+        transitionRetryTimers.delete(handle);
+        if (stopped || !canReport()) return;
+        if (!currentSessions.some((s) => s.id === t.agent_id && s.state === t.to)) return;
+        void postTransition(t, false);
+      }, TRANSITION_RETRY_MS);
+      transitionRetryTimers.add(handle);
+    }
   }
 
   function scheduleSnapshot(): void {
+    clearSnapshotRetry();
+    snapshotRetryAttempt = 0;
     if (debounceTimer !== null || stopped) return;
     debounceTimer = timers.setTimeout(() => {
       debounceTimer = null;
@@ -266,6 +306,9 @@ export function createReporter(deps: ReporterDeps) {
   function stop(): void {
     stopped = true;
     removeSettingsListener();
+    clearSnapshotRetry();
+    for (const h of transitionRetryTimers) timers.clearTimeout(h);
+    transitionRetryTimers.clear();
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);
     if (heartbeatTimer !== null) timers.clearInterval(heartbeatTimer);
     if (tickTimer !== null) timers.clearInterval(tickTimer);
