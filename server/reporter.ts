@@ -167,12 +167,35 @@ export function createReporter(deps: ReporterDeps) {
     }, DEBOUNCE_MS);
   }
 
+  // Alert transitions (into waiting/error/completed) must reach HA on the same tick as a
+  // fresh snapshot: cancel any pending debounce/backoff, POST the snapshot first, and only
+  // then fire the transition events. Re-check each transition against the live sessions so a
+  // session that was viewed or recovered while the snapshot was in flight never gets a late alert.
+  async function flushWithTransitions(transitions: readonly Transition[]): Promise<void> {
+    if (debounceTimer !== null) {
+      timers.clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    clearSnapshotRetry();
+    snapshotRetryAttempt = 0;
+    await postSnapshot();
+    if (stopped || !canReport()) return;
+    for (const t of transitions) {
+      if (currentSessions.some((s) => s.id === t.agent_id && s.state === t.to)) {
+        void postTransition(t);
+      }
+    }
+  }
+
   function recompute(): void {
     if (stopped) return;
     const result = tracker.reconcile([...agents.values()], now());
     currentSessions = result.sessions;
-    for (const t of result.transitions) void postTransition(t);
-    if (result.changed) scheduleSnapshot();
+    if (result.transitions.length > 0) {
+      void flushWithTransitions(result.transitions);
+    } else if (result.changed) {
+      scheduleSnapshot();
+    }
     if (!canReport() && !warnedDisabled) {
       warnedDisabled = true;
       log("Reporting idle: enabled/haUrl/haToken/serverId not all set");
