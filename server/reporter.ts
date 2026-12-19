@@ -19,6 +19,39 @@ const FALLBACK_TICK_MS = 45_000;
 export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
 export const CONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
 
+/**
+ * Redacts credential material from any error text: Bearer tokens, `token=`/
+ * `password=` style pairs, URL userinfo and query strings. The HA token lives in
+ * the Authorization header and never appears in fetch errors, but this keeps the
+ * guarantee explicit so a future cause message can never leak it.
+ */
+function redactSensitive(text: string): string {
+  return text
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(token|password|secret|authorization|api[_-]?key)\s*[=:]\s*\S+/gi, "$1=[REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, "$1[REDACTED]@")
+    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, "$1?[REDACTED]");
+}
+
+/**
+ * Structural error detail for logs: name + message + the undici `cause` code and
+ * message (the real network reason behind a bare `TypeError: fetch failed`),
+ * with credential material redacted. Never logs the request body or headers.
+ */
+function errorDetail(err: unknown): string {
+  const e = err as (Error & { cause?: unknown; code?: string }) | null;
+  const name = e?.name ?? "error";
+  const message = typeof e?.message === "string" ? e.message : "";
+  const cause = e?.cause as (Error & { code?: string }) | undefined;
+  const causeCode = cause?.code ?? e?.code;
+  const causeMessage = typeof cause?.message === "string" ? cause.message : "";
+  const parts = [name];
+  if (message) parts.push(message);
+  if (causeCode) parts.push(`code=${causeCode}`);
+  if (causeMessage) parts.push(`cause=${causeMessage}`);
+  return redactSensitive(parts.join(": "));
+}
+
 type TimerFns = {
   setTimeout: (fn: () => void, ms: number) => unknown;
   clearTimeout: (handle: unknown) => void;
@@ -123,7 +156,7 @@ export function createReporter(deps: ReporterDeps) {
       }
       return true;
     } catch (err) {
-      log(`HA POST ${path} failed: ${(err as Error)?.name ?? "error"}`);
+      log(`HA POST ${path} failed: ${errorDetail(err)}`);
       return false;
     }
   }
@@ -267,7 +300,7 @@ export function createReporter(deps: ReporterDeps) {
     } catch (err) {
       // A transient RPC error must not become an uncaught rejection or block the heartbeat /
       // subscription rebuild; log only the error name (no sensitive detail).
-      log(`Full list failed: ${(err as Error)?.name ?? "error"}`);
+      log(`Full list failed: ${errorDetail(err)}`);
     }
   }
 
@@ -344,7 +377,7 @@ export function createReporter(deps: ReporterDeps) {
     try {
       daemon = await connect(controller.signal);
     } catch (err) {
-      log(`Daemon connect failed: ${(err as Error)?.name ?? "error"}`);
+      log(`Daemon connect failed: ${errorDetail(err)}`);
       if (!stopped) {
         const delay = CONNECT_RETRY_DELAYS_MS[Math.min(connectAttempt++, CONNECT_RETRY_DELAYS_MS.length - 1)];
         connectRetryTimer = timers.setTimeout(() => {
