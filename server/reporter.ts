@@ -15,7 +15,7 @@ const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
 export const DEBOUNCE_MS = 1000;
 export const HEARTBEAT_MS = 60_000;
-const FALLBACK_TICK_MS = 45_000;
+export const FALLBACK_TICK_MS = 45_000;
 export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
 export const CONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
 
@@ -117,6 +117,8 @@ export function createReporter(deps: ReporterDeps) {
   let subscription: OwnedSubscription<PaseoAgentListResult> | null = null;
   let observerCleanup: (() => void) | null = null;
   let subHealthy = false;
+  /** B1-4: consecutive establishment failures of the directory subscription; throttles its log. */
+  let subEstablishFailures = 0;
   let serverId = "";
   let slug = "";
   let reporterId = "";
@@ -357,8 +359,19 @@ export function createReporter(deps: ReporterDeps) {
         },
       });
       subHealthy = true;
-    } catch {
+      subEstablishFailures = 0;
+    } catch (err) {
       subHealthy = false;
+      // B1-4 (dispatch 44-Y): establishment failures must not be silent. Log a redacted,
+      // length-capped message throttled by failure count (first, then every 10th); a
+      // successful establishment resets the streak. Fallback tick / resubscribe unchanged.
+      subEstablishFailures += 1;
+      const count = subEstablishFailures;
+      if (count === 1 || count % 10 === 0) {
+        const detail = errorDetail(err);
+        const capped = detail.length > 200 ? `${detail.slice(0, 200)}…` : detail;
+        log(`Directory subscription establish failed (x${count}): ${capped}`);
+      }
       nextResubAt = now() + resubDelay;
       resubDelay = Math.min(resubDelay * 2, 30_000);
     }

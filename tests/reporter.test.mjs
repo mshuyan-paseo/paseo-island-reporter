@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, SNAPSHOT_RETRY_DELAYS_MS, CONNECT_RETRY_DELAYS_MS } from '../server/reporter.ts';
+import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, FALLBACK_TICK_MS, SNAPSHOT_RETRY_DELAYS_MS, CONNECT_RETRY_DELAYS_MS } from '../server/reporter.ts';
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -48,11 +48,15 @@ function harness(initialAgents, options = {}) {
   const fetchImpl = options.fetchImpl ?? (async () => ({ ok: true, status: 200 }));
   const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: options.hostLabel ?? '公司-pc', relayHosts: '' });
   let listCalls = 0;
+  let subscribeCalls = 0;
+  let subscribeFailTimes = options.subscribeFailTimes ?? 0;
   const daemon = {
     api: {
       agents: {
         list: async (listOpts) => {
           if (listOpts && listOpts.subscribe) {
+            subscribeCalls += 1;
+            if (subscribeCalls <= subscribeFailTimes) throw new Error('subscribe boom');
             return {
               entries: [], pageInfo: { hasMore: false, nextCursor: null },
               subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
@@ -86,6 +90,8 @@ function harness(initialAgents, options = {}) {
   return {
     reporter, settings, timers, calls, logs, daemon,
     connectCalls: () => connectCalls,
+    subscribeCalls: () => subscribeCalls,
+    setSubscribeFailTimes(n) { subscribeFailTimes = n; },
     setNow(ms) { nowMs = ms; },
     setAgents(a) { agents = a; },
     upsert(agent) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } }); },
@@ -768,4 +774,46 @@ test('relay instance with enabled=false issues no POST (does not overwrite the s
   h.timers.flushTimeouts();
   await tick();
   assert.equal(h.calls.length, 0, 'stop after disable still writes nothing');
+});
+
+// Dispatch 44-Y / B1-4: establishment failures of the directory subscription must leave a
+// throttled, redacted log (first failure, then every 10th); a successful establishment resets
+// the streak. The fallback tick / resubscribe behavior itself is unchanged.
+test('subscription establishment failure logs once, throttles by failure count, resets on recovery', async () => {
+  const base = Date.parse('2026-12-18T10:00:00Z');
+  const h = harness([], { subscribeFailTimes: 1000 });
+  await h.reporter.start();
+  const establishLogs = () => h.logs.filter((m) => m.includes('establish failed'));
+  assert.equal(establishLogs().length, 1, 'first establishment failure logs exactly one line');
+  assert.ok(establishLogs()[0].includes('subscribe boom'), 'error message included');
+  assert.ok(establishLogs()[0].length <= 300, 'message length-capped');
+
+  // Failures #2..#9 stay silent; #10 logs again.
+  for (let i = 1; i <= 9; i += 1) {
+    h.setNow(base + i * 60_000);
+    h.timers.fireInterval(FALLBACK_TICK_MS);
+    await tick();
+    await tick();
+  }
+  assert.equal(establishLogs().length, 2, 'only failure #10 adds a second line');
+  assert.ok(establishLogs()[1].includes('10'), 'throttled line carries the failure count');
+
+  // Recovery: establishment succeeds, streak resets.
+  h.setSubscribeFailTimes(0);
+  h.setNow(base + 10 * 60_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick();
+  await tick();
+  assert.equal(h.subscribeCalls(), 11);
+
+  // A later runtime loss + new establishment failure logs again as a first failure.
+  h.setSubscribeFailTimes(1000);
+  h.error();
+  await tick();
+  h.setNow(base + 11 * 60_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick();
+  await tick();
+  assert.equal(establishLogs().length, 3, 'failure after recovery logs again as first');
+  h.reporter.stop();
 });

@@ -31,6 +31,13 @@
 
 ## 版本说明
 
+### v0.1.11（2026-12-19）— 订阅建立失败补节流日志（R16，派单 44-Y / B1-4）
+
+- `server/reporter.ts` 的 `subscribeDirectory` 建立失败（`agents.list({subscribe:{}})` 抛错）此前静默进入退避，无任何日志；现补一条脱敏（复用 `errorDetail`）、限长 200 字符的日志，按失败次数节流：第 1 次与之后每第 10 次各打一条并携带累计次数，建立成功即清零。运行期订阅 error 路径的既有日志、45 秒回退轮询与 5s→30s 重订阅退避行为均不变。
+- `FALLBACK_TICK_MS` 改为导出（与 `DEBOUNCE_MS`/`HEARTBEAT_MS` 一致），供测试按值驱动回退轮询。
+- 测试：`tests/reporter.test.mjs` 新增 1 个用例（首次建立失败打一条、第 2~9 次静默、第 10 次再打、恢复后再次失败重新计为首次），harness 增加 `subscribeFailTimes` 注入；既有 104 用例保留，全套 105 通过。
+- 升 patch：纯可观测性修复，无行为/契约变化；`requirements.paseo` 保持 `>=0.21.5`，SDK pin 与共享连接模块不变。
+
 ### v0.1.10（2026-12-19）— Paseo 0.22.0 适配：静态 legacyLocalCredential + owner 端点兼容回退（R13，派单 34/36）
 
 - SDK pin 升 0.22.0（`@getpaseo/plugin` devDep；运行时 `@getpaseo/client`）。`server/daemon.ts` 拨号边界从已删除的每次尝试 `localCredential` 回调改为 0.22.0 静态 `legacyLocalCredential` 字符串：仅在回环 TCP 轨于客户端创建时读一次；owner IPC 仍预准入（不读凭据、hello 无 auth）。线上 hello 保持 `auth: { kind: "localCredential", token }` 格式；无密码守护进程在 0.21.6 与 0.22.0 均按 `unprotected` 放行无 auth 的 hello，混合版本升级窗口不受影响。
