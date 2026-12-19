@@ -135,6 +135,15 @@ export function createReporter(deps: ReporterDeps) {
   let resubDelay = 5000;
   let warnedDisabled = false;
   let stopController: AbortController | null = null;
+  // G2-2 (dispatch 51-B): single-flight guard for directory (re)subscription so a fallback tick
+  // landing while a rebuild RPC is in flight never creates a second, leaked subscription.
+  let subscribing = false;
+  let resubPending = false;
+  // G2-8: consecutive-failure throttles (first + every 10th, reset on success) for HA POST /
+  // fullList / connect error logs, plus a uniform redact-then-cap detail helper.
+  let postFailStreak = 0;
+  let listFailStreak = 0;
+  let connectFailStreak = 0;
 
   // Single-request atomic alert state machine. The alert token rides inside the snapshot's
   // attributes (ONE HTTPS request), so HA never sees a separate transition event that could
@@ -153,6 +162,13 @@ export function createReporter(deps: ReporterDeps) {
   const base = () => config.haUrl.replace(/\/+$/, "");
   const canReport = () => !stopped && config.enabled && !!base() && !!config.haToken && !!serverId;
 
+  // G2-8: redact first, then cap to 200 chars so no partial secret survives the boundary.
+  const cappedDetail = (err: unknown): string => {
+    const d = errorDetail(err);
+    return d.length > 200 ? `${d.slice(0, 200)}…` : d;
+  };
+  const shouldLogFailure = (streak: number): boolean => streak === 1 || streak % 10 === 0;
+
   async function postJson(path: string, body: unknown): Promise<boolean> {
     const url = base() + path;
     try {
@@ -163,12 +179,16 @@ export function createReporter(deps: ReporterDeps) {
         signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) {
-        log(`HA POST ${path} -> HTTP ${res.status}`);
+        postFailStreak += 1;
+        if (shouldLogFailure(postFailStreak)) log(`HA POST ${path} -> HTTP ${res.status} (x${postFailStreak})`);
         return false;
       }
+      if (postFailStreak > 0) log(`HA POST ${path} recovered after ${postFailStreak} failure(s)`);
+      postFailStreak = 0;
       return true;
     } catch (err) {
-      log(`HA POST ${path} failed: ${errorDetail(err)}`);
+      postFailStreak += 1;
+      if (shouldLogFailure(postFailStreak)) log(`HA POST ${path} failed (x${postFailStreak}): ${cappedDetail(err)}`);
       return false;
     }
   }
@@ -311,8 +331,9 @@ export function createReporter(deps: ReporterDeps) {
       recompute();
     } catch (err) {
       // A transient RPC error must not become an uncaught rejection or block the heartbeat /
-      // subscription rebuild; log only the error name (no sensitive detail).
-      log(`Full list failed: ${errorDetail(err)}`);
+      // subscription rebuild; redacted + capped + throttled (G2-8).
+      listFailStreak += 1;
+      if (shouldLogFailure(listFailStreak)) log(`Full list failed (x${listFailStreak}): ${cappedDetail(err)}`);
     }
   }
 
@@ -329,7 +350,11 @@ export function createReporter(deps: ReporterDeps) {
   }
 
   async function subscribeDirectory(): Promise<void> {
+    // G2-2: single-flight. A tick arriving while a rebuild RPC is in flight only sets a pending
+    // flag; the settle path re-runs once if still unsubscribed, so no concurrent/leaked subscription.
     if (!daemon || stopped || subscription) return;
+    if (subscribing) { resubPending = true; return; }
+    subscribing = true;
     try {
       const result = await daemon.api.agents.list({ subscribe: {}, filter: { includeBackground: true } });
       if (stopped) {
@@ -337,7 +362,14 @@ export function createReporter(deps: ReporterDeps) {
         return;
       }
       if (!result.subscription) {
+        // G2-7: no longer silent — throttled redacted log + the same backoff as the throw path so
+        // the fallback tick does not spin every 45s against a contract-violating host.
         subHealthy = false;
+        subEstablishFailures += 1;
+        const count = subEstablishFailures;
+        if (count === 1 || count % 10 === 0) log(`Directory subscription unavailable (x${count}): host returned no subscription`);
+        nextResubAt = now() + resubDelay;
+        resubDelay = Math.min(resubDelay * 2, 30_000);
         return;
       }
       subscription = result.subscription;
@@ -352,7 +384,9 @@ export function createReporter(deps: ReporterDeps) {
           subHealthy = false;
           observerCleanup?.();
           observerCleanup = null;
+          const lost = subscription;
           subscription = null;
+          void lost?.release().catch(() => {});
           nextResubAt = now() + resubDelay;
           resubDelay = Math.min(resubDelay * 2, 30_000);
           log("Directory subscription failed; falling back to periodic list");
@@ -368,12 +402,16 @@ export function createReporter(deps: ReporterDeps) {
       subEstablishFailures += 1;
       const count = subEstablishFailures;
       if (count === 1 || count % 10 === 0) {
-        const detail = errorDetail(err);
-        const capped = detail.length > 200 ? `${detail.slice(0, 200)}…` : detail;
-        log(`Directory subscription establish failed (x${count}): ${capped}`);
+        log(`Directory subscription establish failed (x${count}): ${cappedDetail(err)}`);
       }
       nextResubAt = now() + resubDelay;
       resubDelay = Math.min(resubDelay * 2, 30_000);
+    } finally {
+      subscribing = false;
+      if (resubPending) {
+        resubPending = false;
+        if (!stopped && !subscription) void subscribeDirectory();
+      }
     }
   }
 
@@ -390,17 +428,29 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
+  // G2-9 (dispatch 51-B): re-read server-id when it was absent at boot but appears later (symmetric
+  // with relay-manager's per-reconcile read), so a late-arriving server-id un-deafens the reporter.
+  async function ensureServerId(): Promise<void> {
+    if (serverId) return;
+    serverId = await readServerId();
+    slug = serverId ? hostSlug(serverId) : "";
+    reporterId = deps.reporterServerId?.trim() || serverId;
+  }
+
   // Bounded backoff reconnect: a failed first connect must not leave the plugin nominally running
   // but silently deaf (no heartbeat, no subscription). Keep retrying 2s/5s/10s/30s (capped) until
   // connect succeeds or stop() is called.
   async function attemptConnect(): Promise<void> {
     if (stopped) return;
+    await ensureServerId();
     const controller = new AbortController();
     stopController = controller;
     try {
       daemon = await connect(controller.signal);
+      connectFailStreak = 0;
     } catch (err) {
-      log(`Daemon connect failed: ${errorDetail(err)}`);
+      connectFailStreak += 1;
+      if (shouldLogFailure(connectFailStreak)) log(`Daemon connect failed (x${connectFailStreak}): ${cappedDetail(err)}`);
       if (!stopped) {
         const delay = CONNECT_RETRY_DELAYS_MS[Math.min(connectAttempt++, CONNECT_RETRY_DELAYS_MS.length - 1)];
         connectRetryTimer = timers.setTimeout(() => {
@@ -423,9 +473,15 @@ export function createReporter(deps: ReporterDeps) {
     }
     if (!stopped && tickTimer === null) {
       tickTimer = timers.setInterval(() => {
-        if (stopped || subHealthy) return;
-        void fullList();
-        if (now() >= nextResubAt) void subscribeDirectory();
+        if (stopped) return;
+        const hadServerId = Boolean(serverId);
+        void ensureServerId().then(() => {
+          if (stopped) return;
+          if (!hadServerId && serverId && canReport()) scheduleSnapshot();
+          if (subHealthy) return;
+          void fullList();
+          if (now() >= nextResubAt) void subscribeDirectory();
+        });
       }, FALLBACK_TICK_MS);
     }
     log(`Reporter started; server=${serverId || "unknown"} slug=${slug || "none"} sessions=${currentSessions.length}`);
