@@ -31,6 +31,15 @@
 
 ## 版本说明
 
+### v0.1.10（2026-12-19）— Paseo 0.22.0 适配：静态 legacyLocalCredential + owner 端点兼容回退（R13，派单 34/36）
+
+- SDK pin 升 0.22.0（`@getpaseo/plugin` devDep；运行时 `@getpaseo/client`）。`server/daemon.ts` 拨号边界从已删除的每次尝试 `localCredential` 回调改为 0.22.0 静态 `legacyLocalCredential` 字符串：仅在回环 TCP 轨于客户端创建时读一次；owner IPC 仍预准入（不读凭据、hello 无 auth）。线上 hello 保持 `auth: { kind: "localCredential", token }` 格式；无密码守护进程在 0.21.6 与 0.22.0 均按 `unprotected` 放行无 auth 的 hello，混合版本升级窗口不受影响。
+- 共享 `server/local-daemon-connection.ts`（舰队模板，5 仓逐字节一致）：0.22.0 凭据契约说明 + 失效安全的 `worker-owner-endpoint.json` 兼容回退，覆盖原地升级时 ≤0.21.6 supervisor 不把 `ownerEndpoint` 写入 `paseo.pid` 的窗口（采纳需 supervisorPid + serverId 双匹配、发布 worker 存活、同一本地 IPC 校验；owner IPC 仍第一优先）。
+- `server/relay.ts` 的 MIGRATION(0.21.7/R12) 注释结论化：0.22.0 `hosts.client()` 签名语义不变（routed client 仅增 archiveWarnings opt-in，与只读代报无关），无需更换路由内部实现。
+- 新增运行时依赖 `zod-aot` 精确 pin `0.21.9`（公共 npm）：protocol 0.22.0 发布的 `ws-outbound.aot.d.ts` 引用其 `CompiledSchema` 类型但未声明依赖，宿主编译器类型扫描缺它即硬失败。纯类型（运行时擦除、零 bundle 影响）；放入 `dependencies` 因托管安装执行 `npm ci --omit=dev`（派单 34 addendum 舰队决策）。
+- 门禁加固：`scripts/check-host-compile.mjs` 新增 `--managed-install` 托管安装模拟（临时副本 + `npm ci --omit=dev` + 真实宿主编译），并纳入 `paseo-upgrade-check` 必跑项；0.22.0 宿主实测 PASS。
+- 测试：共享模块套件新增 4 个兼容回退用例；既有 104 用例与门禁保留。升 patch：兼容适配，无新用户功能、未用 0.22.0 独有宿主 API；`requirements.paseo` 保持 `>=0.21.5`。
+
 ### v0.1.9（2026-12-19）— 代其他主机上报（R11，派单 31A）
 
 - 新增 `relayHosts` 设置（version 保持 1：宿主设置存储在同版本下按当前 schema 解析，Zod 默认值自动补齐新字段，无需迁移）。
