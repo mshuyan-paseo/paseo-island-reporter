@@ -52,6 +52,15 @@ function errorDetail(err: unknown): string {
   return redactSensitive(parts.join(": "));
 }
 
+/** Reads the local daemon serverId from PASEO_HOME/server-id (empty when unavailable). */
+export async function readLocalServerId(): Promise<string> {
+  try {
+    return (await readFile(join(paseoHome(), "server-id"), "utf8")).trim();
+  } catch {
+    return "";
+  }
+}
+
 type TimerFns = {
   setTimeout: (fn: () => void, ms: number) => unknown;
   clearTimeout: (handle: unknown) => void;
@@ -67,6 +76,12 @@ export interface ReporterDeps {
   timers?: TimerFns;
   now?: () => number;
   readServerId?: () => Promise<string>;
+  /**
+   * Writer identity for the snapshot `reporter` attribute. Defaults to this
+   * instance's own serverId (local reporting). Relay instances pass the LOCAL
+   * machine's serverId: the writer is the plugin host, not the relayed host.
+   */
+  reporterServerId?: string;
 }
 
 interface Config {
@@ -93,13 +108,7 @@ export function createReporter(deps: ReporterDeps) {
     clearInterval: (h) => clearInterval(h as ReturnType<typeof setInterval>),
   };
   const now = deps.now ?? Date.now;
-  const readServerId = deps.readServerId ?? (async () => {
-    try {
-      return (await readFile(join(paseoHome(), "server-id"), "utf8")).trim();
-    } catch {
-      return "";
-    }
-  });
+  const readServerId = deps.readServerId ?? readLocalServerId;
 
   const tracker = new SessionTracker();
   const agents = new Map<string, AgentLike>();
@@ -110,6 +119,7 @@ export function createReporter(deps: ReporterDeps) {
   let subHealthy = false;
   let serverId = "";
   let slug = "";
+  let reporterId = "";
   let config: Config = { enabled: true, haUrl: "", haToken: "", hostLabel: "" };
   let currentSessions: IslandSession[] = [];
   let debounceTimer: unknown = null;
@@ -186,7 +196,7 @@ export function createReporter(deps: ReporterDeps) {
     const sentToken = activeAlertToken;
     let ok = false;
     try {
-      const attributes = buildSnapshotAttributes(serverId, config.hostLabel, currentSessions, new Date(now()).toISOString(), sentToken);
+      const attributes = buildSnapshotAttributes(serverId, config.hostLabel, currentSessions, new Date(now()).toISOString(), sentToken, reporterId);
       ok = await postJson(`/api/states/sensor.paseo_island_${slug}`, { state: String(currentSessions.length), attributes });
     } finally {
       snapshotInFlight = false;
@@ -411,6 +421,7 @@ export function createReporter(deps: ReporterDeps) {
   async function start(): Promise<void> {
     serverId = await readServerId();
     slug = serverId ? hostSlug(serverId) : "";
+    reporterId = deps.reporterServerId?.trim() || serverId;
     await readConfig();
     await attemptConnect();
   }

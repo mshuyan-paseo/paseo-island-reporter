@@ -1,10 +1,11 @@
 # 灵动岛状态上报
 
-把本机 Paseo 主会话的实时状态上报到 Home Assistant，供 iPhone 灵动岛汇总显示。插件只观察本机主会话；跨主机汇总、显示拼装与推送全部由 Home Assistant 侧完成。
+把本机 Paseo 主会话的实时状态上报到 Home Assistant，供 iPhone 灵动岛汇总显示。插件只观察主会话；跨主机汇总、显示拼装与推送全部由 Home Assistant 侧完成。可选地，插件可经本机守护进程的主机路由代其他主机上报（relayHosts），写入被代报主机原有的传感器，供其网络出口受限时代为送达 HA。
 
 ## 工作方式
 
 - 通过官方 `agents.list({ subscribe: {} })` 目录订阅监听本机代理更新；断线重连后按全量快照对账，订阅出错时回退到周期巡检并带退避重建订阅。
+- 代报（relayHosts）：为每台配置的主机创建一个独立上报实例，经官方 `hosts.client(serverId)`（本机守护进程 openHostRoute 路由）连接目标主机目录，写入 `sensor.paseo_island_<目标主机 slug>`；haUrl/haToken/enabled 沿用本机设置，hostLabel 用配置里的显示名。路由获取失败与本机连接失败走同一套 2s/5s/10s/30s 有界退避重连，期间不向 HA 写入任何状态；路由建立后断开由 SDK 路由传输自动重开路由恢复，恢复前心跳只重发最近一次已知会话数，绝不误报 0。设置变更即时增删实例（显示名变化重启对应实例）；本机 serverId 不会被代报（同一传感器单一写入方）。
 - 主会话判定：快照父字段 `parentAgentId` 为空，且 labels 中既无 `paseo.parent-agent-id` 也无 `paseo.parent-server-id`（任一信号存在即为子会话，含父会话在别的主机的跨主机子会话），且非 background、未归档、非 closed。
 - 状态判定（一个会话只归一类，优先级 待确认 > 出错 > 运行中 > 已完成）：待确认＝有待处理权限，或 requiresAttention 且 attentionReason 为 permission；出错＝status 为 error，或 requiresAttention 且 attentionReason 为 error；运行中＝running/initializing，或 idle 但 waitingOn 大于 0（waitingOn 缺省时回退 backgroundWork 的 runningCount/count）；已完成＝idle 且无等待任务、requiresAttention 且 attentionReason 为 finished（用户在 Paseo 查看后由宿主清除）。其余（空闲已读、closed）不计为活跃。
 - 上报：普通状态变化去抖约 1 秒后 POST 快照到 `{haUrl}/api/states/sensor.paseo_island_<hostSlug>`（state 为活跃会话数，attributes 含 server_id、host_label、updated_at、alert_token 与各会话 id/title/state/since），另每 60 秒心跳重发。会话进入待确认/出错/已完成时立即取消待发去抖，通过单次快照 POST 在 `attributes.alert_token` 中原子携带告警令牌（不再单独发送 `/api/events/paseo_island_transition` 转换事件），HA 侧按令牌去重，一次 HTTP 请求即送达告警，根治两次请求跨越 1.5s 去抖窗口连推 2 次。单飞防乱序：同一时刻至多一个快照 POST 在途，在途期间的新变化或新告警只标记 dirty，待当前 POST 完成后立即补发最新快照，绝不后发先至覆盖，且旧成功不会清掉在途期间排入的新未确认令牌。告警快照失败后按 3s/8s/15s 快速退避重试（每次重试都重新构造最新快照并携带当前 alert_token），3 次仍失败则交由 60 秒心跳兜底；退避等待期间若该会话已被查看（idle）或恢复 running，alert_token 自动回退为最近已确认令牌（空串或前一已确认令牌），绝不迟到误震动；均不做无限重试。启动连接失败按 2s/5s/10s/30s 有界退避重连直至成功或停止，fullList RPC 异常仅记录不含敏感信息的日志、不产生未捕获拒绝也不阻断心跳与订阅重建。插件启动后的首个快照不补发历史转换（alert_token 为空）。hostSlug 由 serverId 规范化为小写 [a-z0-9_]。
@@ -17,17 +18,25 @@
 - haUrl：Home Assistant 外部地址（例如 `https://60.205.221.217:7446`）。
 - haToken：Home Assistant 长期访问令牌（敏感，仅保存在 daemon 主机的插件设置中）。
 - hostLabel：主机显示名，留空时取主机名。
+- relayHosts：代报主机列表，格式 `serverId=显示名`，逗号分隔，默认空（仅本机上报）。显示名缺省时取 serverId。被代报主机自身应关闭上报（enabled=false），保证同一传感器只有一个写入方；关闭/停止/卸载均不向 HA 写入任何状态，不会覆盖其他写入方的结果。
 
 设置保存在 daemon 主机，由桌面端与手机共享，保存后即时生效。
 
 ## 能力与边界
 
 - 只读官方代理目录与快照字段；不读取 daemon 私有会话文件，不通过 execCommand 调 CLI 取数（仅只读 `server-id` 用于实体命名，与 question-push 同一先例）。
-- 只上报本机主会话；本机与跨主机子会话绝不计数。
+- 只上报主会话；本机与跨主机子会话绝不计数（代报实例同样按目标主机的会话字段判定）。快照 attributes 携带 `reporter`（写入方主机的 serverId），用于核验同一传感器只有一个写入方；HA 侧模板与自动化对属性均为宽松读取，新增属性不影响既有汇总。
 - HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。
 - 支持 Paseo `>=0.21.5`，server-only，无客户端 UI，不修改宿主程序文件。
 
 ## 版本说明
+
+### v0.1.9（2026-12-19）— 代其他主机上报（R11，派单 31A）
+
+- 新增 `relayHosts` 设置（version 保持 1：宿主设置存储在同版本下按当前 schema 解析，Zod 默认值自动补齐新字段，无需迁移）。
+- 新增 `server/relay.ts`（解析 + 经 `hosts.client` 的路由连接）与 `server/relay-manager.ts`（按设置增删/重启代报实例）；代报实例复用 `createReporter` 全部断线/退避/单飞/告警语义。
+- 快照 attributes 新增 `reporter`（写入方 serverId）；`enabled=false`、停止与卸载路径经核实本就不向 HA 写入任何状态，代报关闭不会覆盖其他写入方。
+- 新增 `tests/relay.test.mjs` 与 reporter/payload 代报、断线、关闭用例。`requirements.paseo` 保持 `>=0.21.5`，SDK pin 不变。
 
 ### v0.1.8（2026-12-19）— 共享本机守护进程连接模块 + 失败日志带 cause（R10，派单 27A/29A）
 

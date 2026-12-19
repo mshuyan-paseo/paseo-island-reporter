@@ -46,7 +46,7 @@ function harness(initialAgents, options = {}) {
   const timers = fakeTimers();
   let nowMs = Date.parse('2026-12-18T10:00:00Z');
   const fetchImpl = options.fetchImpl ?? (async () => ({ ok: true, status: 200 }));
-  const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc' });
+  const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: options.hostLabel ?? '公司-pc', relayHosts: '' });
   let listCalls = 0;
   const daemon = {
     api: {
@@ -60,6 +60,7 @@ function harness(initialAgents, options = {}) {
           }
           listCalls += 1;
           if (options.listFailTimes && listCalls <= options.listFailTimes) throw new Error('rpc boom');
+          if (options.listFailAfter && listCalls > options.listFailAfter) throw new Error('rpc boom');
           return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
@@ -79,7 +80,8 @@ function harness(initialAgents, options = {}) {
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return fetchImpl(url, init); },
     timers,
     now: () => nowMs,
-    readServerId: async () => 'srv_ABC',
+    readServerId: options.readServerId ?? (async () => 'srv_ABC'),
+    ...(options.reporterServerId ? { reporterServerId: options.reporterServerId } : {}),
   });
   return {
     reporter, settings, timers, calls, logs, daemon,
@@ -88,6 +90,7 @@ function harness(initialAgents, options = {}) {
     setAgents(a) { agents = a; },
     upsert(agent) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } }); },
     remove(agentId) { observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId } }); },
+    error() { observer.error(new Error('transport lost')); },
     snapshot() { observer.snapshot({ entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' }); },
     states() { return calls.filter((c) => c.url.includes('/api/states/')); },
     events() { return calls.filter((c) => c.url.includes('/api/events/')); },
@@ -662,4 +665,107 @@ test('full lifecycle never issues any /api/events/ request', async () => {
   assert.equal(h.events().length, 0, 'zero event requests across the whole lifecycle');
   assert.ok(h.states().length > 0);
   h.reporter.stop();
+});
+
+// --- Dispatch 31: relay identity / writer attribute / disconnect semantics ---------------------
+
+test('relay instance uses target serverId slug and configured hostLabel; reporter attribute is the writer', async () => {
+  const h = harness([running('a')], {
+    readServerId: async () => 'srv_q6h9fRcT5zn1',
+    reporterServerId: 'srv_nrFyUful_SWy',
+    hostLabel: 'cage',
+  });
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  const snap = h.calls.find((c) => c.url.includes('/api/states/sensor.paseo_island_srv_q6h9frct5zn1'));
+  assert.ok(snap, 'snapshot posted to the TARGET host slug');
+  assert.equal(snap.body.state, '1');
+  assert.equal(snap.body.attributes.server_id, 'srv_q6h9fRcT5zn1', 'subject is the relayed host');
+  assert.equal(snap.body.attributes.host_label, 'cage', 'configured display name');
+  assert.equal(snap.body.attributes.reporter, 'srv_nrFyUful_SWy', 'writer is the local plugin host');
+  assert.ok(h.logs.some((m) => m.includes('server=srv_q6h9fRcT5zn1') && m.includes('slug=srv_q6h9frct5zn1')), 'startup log carries target serverId and slug');
+  h.reporter.stop();
+});
+
+test('local instance reporter attribute defaults to its own serverId', async () => {
+  const h = harness([running('a')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states()[0].body.attributes.reporter, 'srv_ABC');
+  h.reporter.stop();
+});
+
+test('route acquisition failure (target offline) backs off 2s/5s/10s/30s and never posts meanwhile', async () => {
+  const h = harness([running('a')], {
+    connectFails: 4,
+    readServerId: async () => 'srv_TARGET',
+    reporterServerId: 'srv_WRITER',
+    hostLabel: 'cage',
+  });
+  await h.reporter.start();
+  assert.deepEqual(h.timers.pendingDelays(), [CONNECT_RETRY_DELAYS_MS[0]]);
+  assert.equal(h.calls.length, 0, 'no HA write while the route cannot be acquired');
+  assert.equal(h.timers.pendingIntervals().length, 0, 'no heartbeat while disconnected');
+  h.timers.fireTimeout(CONNECT_RETRY_DELAYS_MS[0]); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [CONNECT_RETRY_DELAYS_MS[1]]);
+  h.timers.fireTimeout(CONNECT_RETRY_DELAYS_MS[1]); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [CONNECT_RETRY_DELAYS_MS[2]]);
+  h.timers.fireTimeout(CONNECT_RETRY_DELAYS_MS[2]); await tick();
+  assert.deepEqual(h.timers.pendingDelays(), [CONNECT_RETRY_DELAYS_MS[3]], 'capped at 30s');
+  assert.equal(h.calls.length, 0, 'still no HA write');
+  h.timers.fireTimeout(CONNECT_RETRY_DELAYS_MS[3]); await tick();
+  assert.equal(h.connectCalls(), 5, 'fifth attempt acquires the route');
+  h.timers.flushTimeouts(); await tick();
+  const snap = h.calls.find((c) => c.url.includes('/api/states/sensor.paseo_island_srv_target'));
+  assert.ok(snap, 'snapshot posted after the route is acquired');
+  assert.equal(snap.body.state, '1');
+  assert.equal(snap.body.attributes.reporter, 'srv_WRITER');
+  h.reporter.stop();
+});
+
+test('mid-run route loss keeps the last known session count (never a false 0) until recovery', async () => {
+  // First fullList succeeds (sessions known); every later RPC fails, simulating a
+  // lost route to the target host while the local daemon connection stays up.
+  const h = harness([running('a')], { listFailAfter: 1 });
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states()[0].body.state, '1');
+  h.error(); // subscription error path — same path a routed transport close triggers
+  await tick();
+  assert.ok(h.logs.some((m) => m.includes('Directory subscription failed')), 'subscription loss logged');
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  const snaps = h.states();
+  assert.equal(snaps[snaps.length - 1].body.state, '1', 'heartbeat re-posts the last known count, not 0');
+  assert.ok(snaps.every((s) => s.body.state !== '0'), 'no false zero during the outage');
+  // Fallback tick keeps reconciling: fullList fails (logged), sessions retained.
+  h.timers.fireInterval(45_000);
+  await tick();
+  assert.ok(h.logs.some((m) => m.includes('Full list failed')), 'RPC failure logged without sensitive detail');
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states()[h.states().length - 1].body.state, '1', 'still the last known count');
+  h.reporter.stop();
+});
+
+test('relay instance with enabled=false issues no POST (does not overwrite the sensor)', async () => {
+  const h = harness([running('a')], {
+    readServerId: async () => 'srv_TARGET',
+    reporterServerId: 'srv_WRITER',
+    hostLabel: 'cage',
+  });
+  await h.reporter.start();
+  h.settings.set({ enabled: false, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'cage', relayHosts: 'srv_TARGET=cage' });
+  await tick();
+  h.timers.flushTimeouts();
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.calls.length, 0, 'disabled relay never writes HA');
+  h.reporter.stop();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.calls.length, 0, 'stop after disable still writes nothing');
 });

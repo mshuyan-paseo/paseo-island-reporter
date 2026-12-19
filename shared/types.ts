@@ -12,6 +12,8 @@ export interface SnapshotAttributes {
   host_label: string;
   updated_at: string;
   alert_token: string;
+  /** serverId of the WRITING host (the plugin's own daemon), for single-writer verification. */
+  reporter: string;
   sessions: IslandSession[];
 }
 

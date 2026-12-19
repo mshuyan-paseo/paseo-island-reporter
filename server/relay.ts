@@ -1,0 +1,76 @@
+import type { PaseoApi } from "@getpaseo/client";
+import { connectLocalDaemon, type LocalDaemon } from "./daemon.ts";
+
+export interface RelayHost {
+  serverId: string;
+  label: string;
+}
+
+const SERVER_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Parses the `relayHosts` setting: comma-separated `serverId=displayName` entries.
+ * Deterministic rules:
+ * - entries are trimmed; empty entries are skipped;
+ * - a missing `=` or an empty display name falls back to the serverId as label;
+ * - serverIds must match [A-Za-z0-9_-]+ (slug safety); other entries are skipped;
+ * - duplicate serverIds: the first entry wins.
+ */
+export function parseRelayHosts(raw: unknown): RelayHost[] {
+  if (typeof raw !== "string") return [];
+  const out: RelayHost[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const entry = part.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf("=");
+    const serverId = (eq === -1 ? entry : entry.slice(0, eq)).trim();
+    const label = (eq === -1 ? "" : entry.slice(eq + 1)).trim();
+    if (!serverId || !SERVER_ID_PATTERN.test(serverId) || seen.has(serverId)) continue;
+    seen.add(serverId);
+    out.push({ serverId, label: label || serverId });
+  }
+  return out;
+}
+
+/**
+ * Connects to a remote host's daemon THROUGH the local daemon's host route,
+ * returning the same { api, close } shape as connectLocalDaemon so a relay
+ * instance reuses createReporter unchanged.
+ *
+ * Reuses the SDK's public PaseoHostActions.client() (the createPaseoApi system
+ * the reporter already uses): the origin stays the lean local client; the SDK
+ * opens the host route (openHostRoute), builds the routed client with the
+ * origin's frame codecs and createHostChannelTransport, acquires with reconnect
+ * DISABLED (so an offline target / refused route surfaces as a connect failure
+ * to the reporter's bounded attemptConnect backoff — no HA writes meanwhile),
+ * then enables reconnect once established. The routed transport re-opens the
+ * route on every reconnect attempt and closes when the origin connection drops,
+ * giving the same loss/recovery semantics as the local instance (subscription
+ * error → fallback tick → resubscribe; last known sessions retained, never 0).
+ *
+ * The local api owns the routed scope: local.close() cascades release, and the
+ * explicit routed.dispose() first keeps the order deterministic. Both are
+ * idempotent.
+ *
+ * MIGRATION(0.21.7 / R12): when the SDK moves to the public transport API,
+ * swap the routing internals here; this function stays the single routing
+ * entry point for relay instances.
+ */
+export async function connectRoutedDaemon(serverId: string, signal: AbortSignal): Promise<LocalDaemon> {
+  const local = await connectLocalDaemon(signal);
+  let routed: PaseoApi;
+  try {
+    routed = await local.api.hosts.client(serverId);
+  } catch (err) {
+    await local.close().catch(() => {});
+    throw err;
+  }
+  return {
+    api: routed,
+    close: async () => {
+      await routed.dispose().catch(() => {});
+      await local.close().catch(() => {});
+    },
+  };
+}
