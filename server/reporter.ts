@@ -10,6 +10,7 @@ import { connectLocalDaemon, paseoHome, type LocalDaemon } from "./daemon.ts";
 import { buildSnapshotAttributes } from "./payload.ts";
 import { hostSlug } from "./slug.ts";
 import { SessionTracker } from "./transitions.ts";
+import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
 
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
@@ -18,39 +19,6 @@ export const HEARTBEAT_MS = 60_000;
 export const FALLBACK_TICK_MS = 45_000;
 export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
 export const CONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
-
-/**
- * Redacts credential material from any error text: Bearer tokens, `token=`/
- * `password=` style pairs, URL userinfo and query strings. The HA token lives in
- * the Authorization header and never appears in fetch errors, but this keeps the
- * guarantee explicit so a future cause message can never leak it.
- */
-function redactSensitive(text: string): string {
-  return text
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
-    .replace(/\b(token|password|secret|authorization|api[_-]?key)\s*[=:]\s*\S+/gi, "$1=[REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, "$1[REDACTED]@")
-    .replace(/(https?:\/\/[^\s?]+)\?[^\s]*/gi, "$1?[REDACTED]");
-}
-
-/**
- * Structural error detail for logs: name + message + the undici `cause` code and
- * message (the real network reason behind a bare `TypeError: fetch failed`),
- * with credential material redacted. Never logs the request body or headers.
- */
-function errorDetail(err: unknown): string {
-  const e = err as (Error & { cause?: unknown; code?: string }) | null;
-  const name = e?.name ?? "error";
-  const message = typeof e?.message === "string" ? e.message : "";
-  const cause = e?.cause as (Error & { code?: string }) | undefined;
-  const causeCode = cause?.code ?? e?.code;
-  const causeMessage = typeof cause?.message === "string" ? cause.message : "";
-  const parts = [name];
-  if (message) parts.push(message);
-  if (causeCode) parts.push(`code=${causeCode}`);
-  if (causeMessage) parts.push(`cause=${causeMessage}`);
-  return redactSensitive(parts.join(": "));
-}
 
 /** Reads the local daemon serverId from PASEO_HOME/server-id (empty when unavailable). */
 export async function readLocalServerId(): Promise<string> {
@@ -162,12 +130,8 @@ export function createReporter(deps: ReporterDeps) {
   const base = () => config.haUrl.replace(/\/+$/, "");
   const canReport = () => !stopped && config.enabled && !!base() && !!config.haToken && !!serverId;
 
-  // G2-8: redact first, then cap to 200 chars so no partial secret survives the boundary.
-  const cappedDetail = (err: unknown): string => {
-    const d = errorDetail(err);
-    return d.length > 200 ? `${d.slice(0, 200)}…` : d;
-  };
-  const shouldLogFailure = (streak: number): boolean => streak === 1 || streak % 10 === 0;
+  // G2-8 / R2-G2-04 (dispatch 65-B, C2): redact-then-cap detail and the first+every-10th throttle
+  // now live in the shared log-hygiene module so relay-manager and the entry use the same contract.
 
   async function postJson(path: string, body: unknown): Promise<boolean> {
     const url = base() + path;
@@ -415,8 +379,21 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
+  // R2-G2-03 (dispatch 65-B, C4): settings.read() is an RPC (SDK settings.js defineRpc) and rejects
+  // on transport failure. Degrade like dsh SettingsGate read_error: keep the last good config, log a
+  // redacted+capped+throttled reason, and never let start()/the settings callback escape an
+  // unhandledRejection. A later successful read restores normal gating and resets the streak.
+  let settingsReadFailStreak = 0;
   async function readConfig(): Promise<void> {
-    const state = await settings.read();
+    let state: Awaited<ReturnType<typeof settings.read>>;
+    try {
+      state = await settings.read();
+    } catch (err) {
+      settingsReadFailStreak += 1;
+      if (shouldLogFailure(settingsReadFailStreak)) log(`Settings read failed (x${settingsReadFailStreak}): ${cappedDetail(err)}`);
+      return;
+    }
+    settingsReadFailStreak = 0;
     if (state.status === "ready") {
       const v = state.values;
       config = {

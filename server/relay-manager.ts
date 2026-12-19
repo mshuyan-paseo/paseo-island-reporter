@@ -3,6 +3,7 @@ import { reporterSettings } from "../shared/settings.ts";
 import type { LocalDaemon } from "./daemon.ts";
 import { connectRoutedDaemon, parseRelayHosts, type RelayHost } from "./relay.ts";
 import { createReporter, readLocalServerId } from "./reporter.ts";
+import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
 
 type ReporterSettings = PluginSettings<typeof reporterSettings.schema>;
 
@@ -41,6 +42,9 @@ export function createRelayManager(deps: RelayManagerDeps) {
   let stopped = false;
   let localServerId = "";
   let queue: Promise<void> = Promise.resolve();
+  // R2-G2-04 (dispatch 65-B, C2): consecutive reconcile failures throttle their log (first + every
+  // 10th); a successful reconcile resets the streak.
+  let reconcileFailStreak = 0;
 
   // Relay instances share the local settings document (enabled/haUrl/haToken gate
   // them exactly like the local instance); only hostLabel is overridden with the
@@ -100,13 +104,15 @@ export function createRelayManager(deps: RelayManagerDeps) {
       instances.set(serverId, { reporter, label: entry.label });
       log(`Relay instance starting: server=${serverId} label=${entry.label}`);
       void reporter.start().catch((err) =>
-        log(`[relay ${serverId}] start failed: ${err instanceof Error ? err.message : String(err)}`));
+        log(`[relay ${serverId}] start failed: ${cappedDetail(err)}`));
     }
   }
 
   function enqueue(): void {
-    queue = queue.then(reconcile).catch((err) =>
-      log(`Relay reconcile failed: ${err instanceof Error ? err.message : String(err)}`));
+    queue = queue.then(reconcile).then(() => { reconcileFailStreak = 0; }).catch((err) => {
+      reconcileFailStreak += 1;
+      if (shouldLogFailure(reconcileFailStreak)) log(`Relay reconcile failed (x${reconcileFailStreak}): ${cappedDetail(err)}`);
+    });
   }
 
   const removeSettingsListener = settings.subscribe(() => enqueue());

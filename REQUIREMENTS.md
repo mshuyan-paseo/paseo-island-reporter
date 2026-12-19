@@ -43,9 +43,11 @@
 - 原始需求：用户未配置/关闭时不向 HA 写任何状态，避免覆盖其他写入方。
 - 验收场景与真实宿主契约：
   1. enabled=false 或缺 haUrl/haToken 时零 POST。
+  2. settings.read() RPC 传输失败时 readConfig 安全降级（保留上一份有效配置+脱敏限长节流日志），start 与设置变更回调零 unhandledRejection，读取恢复后正常门控（派单 65-B / R2-G2-03，对齐 dsh SettingsGate read_error）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/reporter.test.mjs` :: `disabled gate suppresses POSTs`
+  - `tests/fix65b.test.mjs` :: `R2-G2-03 readConfig failure degrades safely: start resolves, throttled log, no unhandledRejection`
 
 ### REQ-05：断线回退轮询、退避重订阅、不假 0
 - 状态：`active`
@@ -84,10 +86,12 @@
 - 原始需求：HA POST/fullList/connect 持续失败不刷屏、不泄凭据；无订阅契约违反分支不再静默。
 - 验收场景与真实宿主契约：
   1. 先脱敏再限长 200；首条+每第10节流、成功重置+恢复日志；无订阅分支有日志+退避。
+  2. relay-manager 的 reconcile/start 失败日志与 index.server 的 start catch 同样收敛到共享 log-hygiene 脱敏限长函数（reconcile 连续失败节流、成功清零），不得裸打 err.message（派单 65-B / R2-G2-04）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/g2-behavior.test.mjs` :: `G2-8 HA POST failure logs throttled and recovery logged`
   - `tests/g2-behavior.test.mjs` :: `G2-7 no-subscription branch logs and backs off`
+  - `tests/fix65b.test.mjs` :: `R2-G2-04 relay reconcile/start failure logs are redacted and capped (C2)`
 
 ### REQ-09：server-id 迟现自动重读
 - 状态：`active`
@@ -108,4 +112,5 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 65-B（R2-G2 统一根治）：REQ-04 补 settings.read 失败降级验收与绑定（R2-G2-03）；REQ-08 补 relay-manager/entry 日志收敛验收与绑定（R2-G2-04），抽取 server/log-hygiene.ts 为本仓单一权威脱敏函数。OVERVIEW.md 版本说明新增 Unreleased 与 v0.1.12 条目。
 - `2026-12-20`：依 R20/派单 51-B 首次建立本档案；REQ-01…05 为历史需求忠实还原（待用户核对），REQ-06 源自派单 31A，REQ-07…09 绑定 51-B 修复（commit 75373f7，dev）。

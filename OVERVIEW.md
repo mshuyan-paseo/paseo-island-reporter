@@ -31,6 +31,20 @@
 
 ## 版本说明
 
+### Unreleased
+
+- 派单 65-B（R2-G2，C4）：`readConfig` 增加 try/catch 降级——`settings.read()` 是 RPC（SDK `settings.js` `defineRpc`），传输失败会 reject；现读取失败时保留上一份有效配置、打一条脱敏限长按失败次数节流的日志（对齐 dsh `SettingsGate` 的 `read_error` 语义），后续读取成功即恢复正常门控并清零。`index.server.ts` 的 `reporter.start()` 补 `.catch` 兜底，start 与设置变更回调零 unhandledRejection（R2-G2-03）。回归：`tests/fix65b.test.mjs`（注入 settings.read reject，还原真实 RPC 拒绝形状）。
+- 派单 65-B（R2-G2，C2）：抽取 `server/log-hygiene.ts` 为本仓单一权威脱敏函数（`redactSensitive`/`errorDetail`/`cappedDetail` 先脱敏再限长 200/`shouldLogFailure` 首条+每第10），`reporter.ts` 改用共享模块；`relay-manager.ts` 的 reconcile/start 失败日志与 `index.server.ts` 的 start catch 全部收敛到该模块（reconcile 连续失败节流、成功清零），不再裸打 `err.message`（R2-G2-04）。回归：`tests/fix65b.test.mjs`。
+
+### v0.1.12（2026-12-20）— 订阅重建单飞防泄漏 + 失败日志节流脱敏 + server-id 迟现重读（R20，派单 51-B/53）
+
+- G2-2：`subscribeDirectory` 增加在途单飞守卫（`subscribing`/`resubPending`），重建 RPC 挂起跨 tick 时不再并发创建第二个泄漏订阅；settle 后若有待重跑请求再跑一次，error/stop 路径释放全部已建订阅。
+- G2-7：`!result.subscription` 契约违反分支不再静默——补脱敏限长节流日志并与 throw 路径同样设置 `nextResubAt`/`resubDelay` 退避。
+- G2-8：HA POST/fullList/connect 失败日志统一先脱敏再限长 200、首条+每第10节流、成功重置并打恢复日志。
+- G2-9：本地 server-id 启动时缺失而后出现时，`attemptConnect`/回退 tick 重读并恢复上报（与 relay-manager 每轮 reconcile 重读对称）。
+- 派单 53：同步 `check-requirements.mjs` 门禁、精确 ASAR Pickle 解码、共享 `local-daemon-connection.ts` 的 `redactAndCapLog`。新增 REQUIREMENTS.md 原始需求档案（9 REQ）。
+- 升 patch：状态机/可观测性加固，无新用户功能；`requirements.paseo` 保持 `>=0.21.5`，SDK pin 与共享连接模块不变。
+
 ### v0.1.11（2026-12-19）— 订阅建立失败补节流日志（R16，派单 44-Y / B1-4）
 
 - `server/reporter.ts` 的 `subscribeDirectory` 建立失败（`agents.list({subscribe:{}})` 抛错）此前静默进入退避，无任何日志；现补一条脱敏（复用 `errorDetail`）、限长 200 字符的日志，按失败次数节流：第 1 次与之后每第 10 次各打一条并携带累计次数，建立成功即清零。运行期订阅 error 路径的既有日志、45 秒回退轮询与 5s→30s 重订阅退避行为均不变。
