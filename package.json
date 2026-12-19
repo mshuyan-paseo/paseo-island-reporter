@@ -27,5 +27,12 @@
     "@types/ws": "^8.18.0",
     "typescript": "^5.9.3",
     "zod": "4.6.7"
+  },
+  "paseoGates": {
+    "sanitizers": [
+      "redactSensitive",
+      "cappedDetail",
+      "redactAndCapLog"
+    ]
   }
 }
