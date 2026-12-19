@@ -1,0 +1,111 @@
+# 灵动岛状态上报 — 原始需求档案
+
+- 插件 ID：`paseo-island-reporter`
+- 最后更新：`2026-12-20`
+- 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
+
+## 需求条目
+
+### REQ-01：主会话状态快照上报 Home Assistant
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「工作方式」（去抖快照+60s 心跳，供 iPhone 灵动岛汇总）。
+- 原始需求：用户希望 iPhone 灵动岛实时看到本机 Paseo 主会话的活跃数量与状态，变化约 1s 内送达 HA，另有心跳兜底。
+- 验收场景与真实宿主契约：
+  1. 真实目录订阅驱动变化，去抖后 POST `{haUrl}/api/states/sensor.paseo_island_<slug>`，state 为活跃数、attributes 含会话列表。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/reporter.test.mjs` :: `debounced snapshot POST after change, correct slug and state count`
+
+### REQ-02：只报主会话，排除子/背景/归档/closed
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「主会话判定」与 filter.ts（parentAgentId/双 parent label/background/archived/closed）。
+- 原始需求：灵动岛只统计用户主会话，本机与跨主机子会话、背景、已归档、已关闭一律不计数。
+- 验收场景与真实宿主契约：
+  1. 跨主机子会话 upsert 绝不进入快照/计数。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/reporter.test.mjs` :: `cross-host child upsert is never reported`
+
+### REQ-03：告警令牌单请求原子送达与回滚防误震
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「上报」（alert_token 随快照原子送达、单飞防乱序、回滚防迟到误震）。
+- 原始需求：会话进入待确认/出错/已完成时灵动岛只震一次；失败重试期间若会话已被查看/恢复，不得迟到误震；后发快照不得覆盖先发。
+- 验收场景与真实宿主契约：
+  1. 告警立即取消去抖、单快照携带 alert_token；在途新告警只标 dirty 待补发；回退到已确认令牌。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/reporter.test.mjs` :: `single-flight: a new alert during an in-flight POST does not issue a concurrent POST and is re-sent after it settles, preserving the new unconfirmed token`
+  - `tests/reporter.test.mjs` :: `failed alert then session viewed during backoff rolls alert_token back to the confirmed empty token (no late vibration)`
+
+### REQ-04：设置门控（enabled/haUrl/haToken）
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW「设置」。
+- 原始需求：用户未配置/关闭时不向 HA 写任何状态，避免覆盖其他写入方。
+- 验收场景与真实宿主契约：
+  1. enabled=false 或缺 haUrl/haToken 时零 POST。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/reporter.test.mjs` :: `disabled gate suppresses POSTs`
+
+### REQ-05：断线回退轮询、退避重订阅、不假 0
+- 状态：`active`
+- 来源：历史提交与文档还原（待用户核对）；OVERVIEW（45s 回退、5s→30s 重订阅退避、断线保留最近已知数）。
+- 原始需求：订阅/路由断开时灵动岛不显示假 0，保留最近已知会话数，恢复后自动重建订阅。
+- 验收场景与真实宿主契约：
+  1. 运行期路由丢失心跳重发最近已知数；回退 tick 重建订阅带退避。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/reporter.test.mjs` :: `mid-run route loss keeps the last known session count (never a false 0) until recovery`
+
+### REQ-06：relayHosts 代报与单一写入方
+- 状态：`active`
+- 来源：用户原始指令（派单 31A / R11，2026-12-19）；OVERVIEW「代报」与 relay-manager.ts。
+- 原始需求：网络受限主机（如 cage）不装/不启用上报，由公司-pc 经本机 daemon 路由代报其传感器；同一传感器单一写入方，本机 serverId 不被代报。
+- 验收场景与真实宿主契约：
+  1. 代报实例写目标 slug、hostLabel 用配置名、reporter 属性为写入方；本机 serverId 跳过；停止/移除不写 HA。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/relay.test.mjs` :: `manager never relays the local host and stops everything on stop()`
+  - `tests/reporter.test.mjs` :: `relay instance uses target serverId slug and configured hostLabel; reporter attribute is the writer`
+
+### REQ-07：订阅重建单飞防泄漏
+- 状态：`active`
+- 来源：用户原始指令（派单 51-B / G2-2，2026-12-20）；r1-audit-G2.md。
+- 原始需求：重建订阅 RPC 挂起时不得并发创建第二个泄漏订阅；停止时全部已建订阅释放。
+- 验收场景与真实宿主契约：
+  1. 在途单飞守卫，tick 仅置待重跑；stop 释放全部、无活跃回调残留。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/g2-behavior.test.mjs` :: `G2-2 subscribeDirectory single-flight: no concurrent rebuild, stop releases every subscription`
+
+### REQ-08：失败日志脱敏限长节流与无订阅分支可见
+- 状态：`active`
+- 来源：用户原始指令（派单 51-B / G2-7、G2-8，2026-12-20）。
+- 原始需求：HA POST/fullList/connect 持续失败不刷屏、不泄凭据；无订阅契约违反分支不再静默。
+- 验收场景与真实宿主契约：
+  1. 先脱敏再限长 200；首条+每第10节流、成功重置+恢复日志；无订阅分支有日志+退避。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/g2-behavior.test.mjs` :: `G2-8 HA POST failure logs throttled and recovery logged`
+  - `tests/g2-behavior.test.mjs` :: `G2-7 no-subscription branch logs and backs off`
+
+### REQ-09：server-id 迟现自动重读
+- 状态：`active`
+- 来源：用户原始指令（派单 51-B / G2-9，2026-12-20）。
+- 原始需求：启动时 server-id 缺失而后出现时，上报应自动恢复而非永久聋。
+- 验收场景与真实宿主契约：
+  1. attemptConnect/回退 tick 在 serverId 空时重读，识别后开始正常上报。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/g2-behavior.test.mjs` :: `G2-9 late server-id is re-read and reporting starts`
+
+## 非目标与显式取舍
+
+- 不单独发 `/api/events/paseo_island_transition`：告警令牌随快照单请求原子送达，避免跨 HA 去抖窗口连推两次。
+- server-only，无客户端 UI；不修改宿主程序文件。
+- 部署取舍：cage 不装/不启用 reporter，由公司-pc 代报（relayHosts），保证同一传感器单一写入方（用户确认）。
+- 不伪造数值余量；快照仅状态与计数。
+
+## 需求变更记录
+
+- `2026-12-20`：依 R20/派单 51-B 首次建立本档案；REQ-01…05 为历史需求忠实还原（待用户核对），REQ-06 源自派单 31A，REQ-07…09 绑定 51-B 修复（commit 75373f7，dev）。
