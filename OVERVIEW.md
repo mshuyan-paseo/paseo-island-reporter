@@ -26,3 +26,11 @@
 - 只上报本机主会话；本机与跨主机子会话绝不计数。
 - HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。
 - 支持 Paseo `>=0.21.5`，server-only，无客户端 UI，不修改宿主程序文件。
+
+## 版本说明
+
+### v0.1.8（2026-12-19）— 共享本机守护进程连接模块 + 失败日志带 cause（R10，派单 27A/29A）
+
+- 接入舰队共享 `server/local-daemon-connection.ts`（sync-gates 同步，5 仓逐字节一致，仅依赖 node: 内置模块）：地址解析（owner IPC→pid.listen→config→默认，多监听逗号拆分、通配映射、本地性过滤）、就绪/无地址错误分类、统一重试与凭据读取集中化；`server/daemon.ts` 保留 ipcTransport 与 owner-first + ENOENT/ECONNREFUSED 一次性回退连接逻辑。
+- 失败日志可观测性修复：`server/reporter.ts` 的 `HA POST ... failed`、`Full list failed`、`Daemon connect failed` 三处由仅打 `err.name`（恒为 TypeError）改为带 `err.message` 与脱敏后的 `err.cause`（code+message），根治 26B 第1项「只打 TypeError 不带 cause」；新增 redactSensitive 脱敏 Bearer/token/URL userinfo/query，杜绝凭据泄露。
+- 新增 `tests/local-daemon-connection.test.mjs` 回归（多监听/通配/null 就绪回退/非回环拒绝/owner 优先/凭据/重试日志策略）。既有测试与门禁保留。升 patch：缺陷修复（可观测性）+内部重构；`requirements.paseo` 保持 `>=0.21.5`，SDK pin 不变。
