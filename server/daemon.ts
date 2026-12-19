@@ -41,7 +41,8 @@ export interface LocalDaemon {
  * comma-split, wildcard mapping, local-only filtering and the credential read
  * all live in the shared local-daemon-connection module (sync-gates template);
  * this file keeps only the reporter-specific dialer. Loopback fallback reads
- * local-credential only on the non-owner track.
+ * local-credential ONCE at client creation (static `legacyLocalCredential`,
+ * 0.22.0 contract) and only on the non-owner track.
  */
 export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaemon> {
   const home = paseoHome();
@@ -50,15 +51,19 @@ export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaem
   const fallback = resolution.fallbackListen ?? undefined;
 
   const open = async (endpoint: string, isOwner: boolean): Promise<LocalDaemon> => {
-    const localCredential = isOwner
+    // 0.22.0 SDK contract: STATIC legacyLocalCredential read once per client
+    // creation; owner IPC is pre-admitted and never reads/attaches a credential.
+    // 0.22.0 daemons no longer write local-credential, so the passwordless TCP
+    // hello omits auth (`unprotected` admission on 0.21.6 and 0.22.0 alike).
+    const legacyLocalCredential = isOwner
       ? undefined
-      : async () => readLocalCredentialText(home, "local-credential") ?? undefined;
+      : readLocalCredentialText(home, "local-credential") ?? undefined;
     const client = createLeanHostClient(endpoint, {
       clientId: `paseo-island-reporter-${process.pid}`,
       clientType: "cli",
       connectTimeoutMs: 8000,
       reconnect: { enabled: true },
-      ...(localCredential ? { localCredential } : {}),
+      ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
       ...(isOwner ? { transportFactory: ipcTransport(endpoint) } : {}),
     });
     try {

@@ -53,8 +53,11 @@ export function parseRelayHosts(raw: unknown): RelayHost[] {
  * explicit routed.dispose() first keeps the order deterministic. Both are
  * idempotent.
  *
- * MIGRATION(0.21.7 / R12): when the SDK moves to the public transport API,
- * swap the routing internals here; this function stays the single routing
+ * R13 (0.22.0, dispatch 34-S5): the former MIGRATION(0.21.7 / R12) note is
+ * resolved — hosts.client() keeps its signature and semantics in 0.22.0
+ * (hosts/index.d.ts unchanged; the routed client only adds the
+ * workspace_archive_warnings opt-in, irrelevant to this read-only reporter).
+ * No routing-internal swap is needed; this function stays the single routing
  * entry point for relay instances.
  */
 export async function connectRoutedDaemon(serverId: string, signal: AbortSignal): Promise<LocalDaemon> {
