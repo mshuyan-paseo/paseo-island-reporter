@@ -17,11 +17,12 @@
     "build:check": "node scripts/check-host-compile.mjs"
   },
   "dependencies": {
-    "@getpaseo/client": "0.21.6",
+    "@getpaseo/client": "0.22.0",
     "ws": "8.23.2"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.21.6",
+    "zod-aot": "https://github.com/getpaseo/zod-aot/releases/download/v0.21.9-paseo.1/zod-aot-0.21.9-paseo.1.tgz",
+    "@getpaseo/plugin": "0.22.0",
     "@types/node": "^24.10.0",
     "@types/ws": "^8.18.0",
     "typescript": "^5.9.3",
