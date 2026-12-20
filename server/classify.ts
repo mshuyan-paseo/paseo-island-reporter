@@ -21,6 +21,32 @@ function waitingCount(agent: AgentLike): number {
   return 0;
 }
 
+/**
+ * Dispatch 73-B: defensive pure read of the session-workbench goal. Non-null only for a live
+ * (active===true), unarchived (archivedAt==null), unstalled (loop.state!=="stalled") goal.
+ * loopState is the loop state when it is one of running/waiting/resuming, else null (missing,
+ * empty or unknown values). Malformed/missing metadata never throws and yields null.
+ */
+export interface ActiveUnstalledGoal {
+  loopState: "running" | "waiting" | "resuming" | null;
+}
+
+export function readActiveUnstalledGoal(agent: AgentLike): ActiveUnstalledGoal | null {
+  const metadata = agent.metadata;
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+  const goal = metadata["session-workbench-goal"];
+  if (!goal || typeof goal !== "object" || Array.isArray(goal)) return null;
+  const g = goal as Record<string, unknown>;
+  if (g.active !== true || g.archivedAt != null) return null;
+  const loop = g.loop;
+  if (loop && typeof loop === "object" && !Array.isArray(loop)) {
+    const state = (loop as Record<string, unknown>).state;
+    if (state === "stalled") return null;
+    if (state === "running" || state === "waiting" || state === "resuming") return { loopState: state };
+  }
+  return { loopState: null };
+}
+
 export function classifyState(agent: AgentLike): IslandState | null {
   const attention = agent.requiresAttention === true;
   const reason = agent.attentionReason;
@@ -33,7 +59,18 @@ export function classifyState(agent: AgentLike): IslandState | null {
   // 运行中: running/initializing, or idle but waiting on background work / subagents.
   if (agent.status === "running" || agent.status === "initializing") return "running";
   if (agent.status === "idle" && waitingCount(agent) > 0) return "running";
-  // 已完成: idle + nothing waited on + requiresAttention + reason=finished (cleared once viewed).
-  if (agent.status === "idle" && attention && reason === "finished") return "completed";
+  if (agent.status === "idle") {
+    // 73-B 目标模式: any intermediate round end / waiting-for-continuation of a live unstalled
+    // goal stays "running" (never a completed alert); a silent draft (no loop, no attention)
+    // is not active at all. waiting/error above already outrank this suppression.
+    const activeGoal = readActiveUnstalledGoal(agent);
+    if (activeGoal) {
+      if (activeGoal.loopState !== null || (attention && reason === "finished")) return "running";
+      return null;
+    }
+    // 已完成: idle + nothing waited on + requiresAttention + reason=finished (cleared once viewed).
+    // Covers normal sessions, truly finished/exited goals and stalled goals needing intervention.
+    if (attention && reason === "finished") return "completed";
+  }
   return null;
 }

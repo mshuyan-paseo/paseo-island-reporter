@@ -9,7 +9,7 @@ import type { AgentLike } from "./agent-fields.ts";
 import { connectLocalDaemon, paseoHome, type LocalDaemon } from "./daemon.ts";
 import { buildSnapshotAttributes } from "./payload.ts";
 import { hostSlug } from "./slug.ts";
-import { SessionTracker } from "./transitions.ts";
+import { COMPLETED_SETTLE_MS, SessionTracker } from "./transitions.ts";
 import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
 
 const PAGE_LIMIT = 200;
@@ -44,6 +44,8 @@ export interface ReporterDeps {
   timers?: TimerFns;
   now?: () => number;
   readServerId?: () => Promise<string>;
+  /** Dispatch 73-B: running->completed confirmation window; defaults to COMPLETED_SETTLE_MS. */
+  completedSettleMs?: number;
   /**
    * Writer identity for the snapshot `reporter` attribute. Defaults to this
    * instance's own serverId (local reporting). Relay instances pass the LOCAL
@@ -78,7 +80,7 @@ export function createReporter(deps: ReporterDeps) {
   const now = deps.now ?? Date.now;
   const readServerId = deps.readServerId ?? readLocalServerId;
 
-  const tracker = new SessionTracker();
+  const tracker = new SessionTracker({ completedSettleMs: deps.completedSettleMs ?? COMPLETED_SETTLE_MS });
   const agents = new Map<string, AgentLike>();
   let stopped = false;
   let daemon: LocalDaemon | null = null;
@@ -99,6 +101,8 @@ export function createReporter(deps: ReporterDeps) {
   let connectAttempt = 0;
   let heartbeatTimer: unknown = null;
   let tickTimer: unknown = null;
+  // 73-B: single settle timer for the earliest pending running->completed confirmation.
+  let settleTimer: unknown = null;
   let nextResubAt = 0;
   let resubDelay = 5000;
   let warnedDisabled = false;
@@ -226,6 +230,13 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
+  function clearSettleTimer(): void {
+    if (settleTimer !== null) {
+      timers.clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+  }
+
   function scheduleSnapshot(): void {
     clearSnapshotRetry();
     snapshotRetryAttempt = 0;
@@ -251,6 +262,15 @@ export function createReporter(deps: ReporterDeps) {
   function recompute(): void {
     if (stopped) return;
     const result = tracker.reconcile([...agents.values()], now());
+    // 73-B: (re)arm the settle timer from the tracker's earliest confirmation deadline.
+    clearSettleTimer();
+    if (result.nextSettleAtMs !== null) {
+      const delay = Math.max(0, result.nextSettleAtMs - now());
+      settleTimer = timers.setTimeout(() => {
+        settleTimer = null;
+        recompute();
+      }, delay);
+    }
     currentSessions = result.sessions;
     if (result.transitions.length > 0) {
       for (const t of result.transitions) pendingAlertSources.set(t.agent_id, t.to);
@@ -483,6 +503,7 @@ export function createReporter(deps: ReporterDeps) {
     removeSettingsListener();
     clearConnectRetry();
     clearSnapshotRetry();
+    clearSettleTimer();
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);
     if (heartbeatTimer !== null) timers.clearInterval(heartbeatTimer);
     if (tickTimer !== null) timers.clearInterval(tickTimer);

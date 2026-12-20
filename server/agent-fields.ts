@@ -25,4 +25,10 @@ export interface AgentLike {
   } | null;
   pendingPermissions?: readonly unknown[] | null;
   updatedAt?: string | null;
+  /**
+   * Full agent metadata (protocol AgentSnapshotPayload / AgentListItemPayload both carry it on
+   * agent_update and fullList). Read defensively; session-workbench goal state lives under
+   * metadata["session-workbench-goal"] (dispatch 73-B).
+   */
+  metadata?: Readonly<Record<string, unknown>> | null;
 }

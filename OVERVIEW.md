@@ -8,7 +8,9 @@
 - 代报（relayHosts）：为每台配置的主机创建一个独立上报实例，经官方 `hosts.client(serverId)`（本机守护进程 openHostRoute 路由）连接目标主机目录，写入 `sensor.paseo_island_<目标主机 slug>`；haUrl/haToken/enabled 沿用本机设置，hostLabel 用配置里的显示名。路由获取失败与本机连接失败走同一套 2s/5s/10s/30s 有界退避重连，期间不向 HA 写入任何状态；路由建立后断开由 SDK 路由传输自动重开路由恢复，恢复前心跳只重发最近一次已知会话数，绝不误报 0。设置变更即时增删实例（显示名变化重启对应实例）；本机 serverId 不会被代报（同一传感器单一写入方）。
 - 主会话判定：快照父字段 `parentAgentId` 为空，且 labels 中既无 `paseo.parent-agent-id` 也无 `paseo.parent-server-id`（任一信号存在即为子会话，含父会话在别的主机的跨主机子会话），且非 background、未归档、非 closed。
 - 状态判定（一个会话只归一类，优先级 待确认 > 出错 > 运行中 > 已完成）：待确认＝有待处理权限，或 requiresAttention 且 attentionReason 为 permission；出错＝status 为 error，或 requiresAttention 且 attentionReason 为 error；运行中＝running/initializing，或 idle 但 waitingOn 大于 0（waitingOn 缺省时回退 backgroundWork 的 runningCount/count）；已完成＝idle 且无等待任务、requiresAttention 且 attentionReason 为 finished（用户在 Paseo 查看后由宿主清除）。其余（空闲已读、closed）不计为活跃。
+- 目标模式判定（派单 73-B）：读取 agent.metadata["session-workbench-goal"]（防御性纯函数，畸形/缺失一律降级为普通会话、绝不抛错）。目标活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑/等待子任务/跨 Provider 接力（loop.state 为 running/waiting/resuming）一律归运行中，绝不发完成通知；用户仅静默存草稿（无 loop、无 attention）不计为活跃、不占灵动岛；目标真正完成（active=false/已归档）或彻底 stalled 停摆才按已完成提醒（stalled 需人工介入）。待确认/出错始终优先于目标模式抑制。
 - 上报：普通状态变化去抖约 1 秒后 POST 快照到 `{haUrl}/api/states/sensor.paseo_island_<hostSlug>`（state 为活跃会话数，attributes 含 server_id、host_label、updated_at、alert_token 与各会话 id/title/state/since），另每 60 秒心跳重发。会话进入待确认/出错/已完成时立即取消待发去抖，通过单次快照 POST 在 `attributes.alert_token` 中原子携带告警令牌（不再单独发送 `/api/events/paseo_island_transition` 转换事件），HA 侧按令牌去重，一次 HTTP 请求即送达告警，根治两次请求跨越 1.5s 去抖窗口连推 2 次。单飞防乱序：同一时刻至多一个快照 POST 在途，在途期间的新变化或新告警只标记 dirty，待当前 POST 完成后立即补发最新快照，绝不后发先至覆盖，且旧成功不会清掉在途期间排入的新未确认令牌。告警快照失败后按 3s/8s/15s 快速退避重试（每次重试都重新构造最新快照并携带当前 alert_token），3 次仍失败则交由 60 秒心跳兜底；退避等待期间若该会话已被查看（idle）或恢复 running，alert_token 自动回退为最近已确认令牌（空串或前一已确认令牌），绝不迟到误震动；均不做无限重试。启动连接失败按 2s/5s/10s/30s 有界退避重连直至成功或停止，fullList RPC 异常仅记录不含敏感信息的日志、不产生未捕获拒绝也不阻断心跳与订阅重建。插件启动后的首个快照不补发历史转换（alert_token 为空）。hostSlug 由 serverId 规范化为小写 [a-z0-9_]。
+- 瞬态抗抖（派单 73-B）：running→completed 须经过 3 秒确认窗（COMPLETED_SETTLE_MS，可经 completedSettleMs 依赖调整）：窗内维持 running 输出（保留原 since、0 transition、0 额外 POST，不消耗 APNs 额度），到期才正式切 completed 并单请求原子推送 alert_token；窗内会话回 running、已读、消失立即取消（零告警），变 waiting/error 则 0ms 立即告警。waiting/error 告警、首次启动 seed 与非 running→completed 路径行为完全不变；stop() 清理唯一 settleTimer，停止后零残留零推送。
 
 ## 设置
 
@@ -30,6 +32,10 @@
 - 支持 Paseo `>=0.21.5`，server-only，无客户端 UI，不修改宿主程序文件。
 
 ## 版本说明
+
+### Unreleased
+
+- 派单 73-B：目标模式中间态不通知 + 通用瞬态防抖根治。`server/agent-fields.ts` 的 AgentLike 增加可选 metadata；`server/classify.ts` 新增防御性纯函数 `readActiveUnstalledGoal`（严格校验对象/字段类型，缺失或畸形返回 null 绝不抛错），目标模式全中间态（活跃未 stalled 的 idle+finished、loop running/waiting/resuming）分类 running，静默草稿返回 null，stalled/真正完成释放 completed，waiting/error 优先级不变。`server/transitions.ts` 导出 `COMPLETED_SETTLE_MS=3000`，SessionTracker 支持 `{completedSettleMs}`，维护 pendingCompletedSince 与 `ReconcileResult.nextSettleAtMs`：running→completed 窗内维持 running（保留 since 与 title 变化检测）、到期精准 1 次 completed transition，窗内回 running/waiting/error/null/消失立即清窗。`server/reporter.ts` ReporterDeps 增加 completedSettleMs，唯一 settleTimer 每次 recompute 按 nextSettleAtMs 清理/重排，stop() 清零。回归：新增 `tests/fix73b.test.mjs` 21 用例（先红后绿）；既有 transitions/reporter 直测 running→completed 用例按 3s 契约推进假时钟、断言不弱化；时序/状态机用例 20 连跑 0 失败。
 
 ### v0.1.13（2026-12-20）
 

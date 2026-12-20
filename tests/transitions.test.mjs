@@ -31,7 +31,11 @@ test('first boot falls back to updatedAt then now', () => {
 test('entering completed after boot fires a transition', () => {
   const t = new SessionTracker();
   t.reconcile([running('a')], T0);
-  const r = t.reconcile([completed('a')], T0 + 5000);
+  // 73-B: running->completed now requires the 3s settle window; advance the fake clock.
+  const mid = t.reconcile([completed('a')], T0 + 5000);
+  assert.equal(mid.sessions[0].state, 'running');
+  assert.deepEqual(mid.transitions, []);
+  const r = t.reconcile([completed('a')], T0 + 8000);
   assert.equal(r.transitions.length, 1);
   assert.equal(r.transitions[0].from, 'running');
   assert.equal(r.transitions[0].to, 'completed');
@@ -50,8 +54,10 @@ test('same state keeps since, no transition', () => {
 test('state change resets since', () => {
   const t = new SessionTracker();
   t.reconcile([running('a')], T0);
-  const r = t.reconcile([completed('a')], T0 + 5000);
-  assert.equal(r.sessions[0].since, new Date(T0 + 5000).toISOString());
+  // 73-B: since resets at the confirmed switch (window expiry), not at first sight.
+  t.reconcile([completed('a')], T0 + 5000);
+  const r = t.reconcile([completed('a')], T0 + 8000);
+  assert.equal(r.sessions[0].since, new Date(T0 + 8000).toISOString());
 });
 
 test('leaving alert to running does not fire', () => {
@@ -66,7 +72,9 @@ test('re-entering an alert state fires again', () => {
   t.reconcile([running('a')], T0);
   t.reconcile([completed('a')], T0 + 1000);
   t.reconcile([running('a')], T0 + 2000);
-  const r = t.reconcile([completed('a')], T0 + 3000);
+  // 73-B: the re-entry needs its own 3s confirmation window.
+  t.reconcile([completed('a')], T0 + 3000);
+  const r = t.reconcile([completed('a')], T0 + 6000);
   assert.equal(r.transitions.length, 1);
   assert.equal(r.transitions[0].to, 'completed');
 });
@@ -101,7 +109,11 @@ test('idle main session waiting on subagents keeps running, completes only when 
   assert.equal(waiting.sessions[0].state, 'running');
   assert.equal(waiting.changed, false);
   assert.deepEqual(waiting.transitions, []);
-  const done = t.reconcile([completed('a', { waitingOn: 0 })], T0 + 10000);
+  // 73-B: running->completed confirmation window; advance the fake clock past 3s.
+  const mid = t.reconcile([completed('a', { waitingOn: 0 })], T0 + 10000);
+  assert.equal(mid.sessions[0].state, 'running');
+  assert.deepEqual(mid.transitions, []);
+  const done = t.reconcile([completed('a', { waitingOn: 0 })], T0 + 13000);
   assert.equal(done.sessions[0].state, 'completed');
   assert.equal(done.transitions.length, 1);
   assert.equal(done.transitions[0].from, 'running');
