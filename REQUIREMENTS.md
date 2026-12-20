@@ -32,7 +32,7 @@
 - 原始需求：会话进入待确认/出错/已完成时灵动岛只震一次；失败重试期间若会话已被查看/恢复，不得迟到误震；后发快照不得覆盖先发。
 - 验收场景与真实宿主契约：
   1. 告警立即取消去抖、单快照携带 alert_token；在途新告警只标 dirty 待补发；回退到已确认令牌。
-  2. 目标模式中间态零延迟静默（派单 73-B）：`metadata["session-workbench-goal"]` 活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑（loop running/waiting/resuming）一律分类 running，0 完成通知、0 额外 POST；静默草稿目标（无 loop、无 attention）返回 null 不占灵动岛；畸形/缺失 metadata 不抛错、按普通会话降级。宿主契约：Paseo 0.22.0 `agent_update` 与 `fullList` 的 agent 均携带完整 metadata。
+  2. 目标模式中间态零延迟静默（派单 73-B）：`metadata["session-workbench-goal"]` 活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑（loop running/waiting/resuming）一律分类 running，0 完成通知、0 额外 POST；静默草稿目标（无 loop、无 attention）返回 null 不占灵动岛；畸形/缺失 metadata 不抛错、按普通会话降级。宿主契约：Paseo 0.22.1 `agent_update` 与 `fullList` 的 agent 均携带完整 metadata。
   3. 零人为延迟（派单 73-B 批注 2 取消 3s 确认窗）：目标真正完成（active=false/已归档）、彻底 stalled 停摆、待审批、出错均 0 延迟通知；非目标会话 running→completed 保持既有 0 延迟立即告警；`server/transitions.ts`、`server/reporter.ts` 与既有单测相对 b202d99 零改动。
 - 验证级别：`auto`
 - 自动化验证：
@@ -121,6 +121,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 76-B：对齐 Paseo SDK `0.22.1` 并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`（上游 #14061 已内联 `CompiledSchema` 类型）；REQ-03 宿主契约版本叙述同步 `0.22.1`（metadata 契约行为不变，公司-pc 真实 0.22.1 宿主门禁全绿）。
 - `2026-12-20`：派单 73-B 批注 2：取消 3s running→completed 确认防抖窗（不人为制造完成延迟），仅保留层 1 语义拦截；追加干净提交还原 `server/transitions.ts`/`server/reporter.ts`/既有单测至 b202d99 原样（严禁 force push），`tests/fix73b.test.mjs` 重写为仅层 1 零延迟回归（16 用例），REQ-03 验收与绑定同步更新。
 - `2026-12-20`：派单 73-B：REQ-03 增补目标模式中间态不发完成通知与 3s 瞬态确认窗验收场景及 `tests/fix73b.test.mjs` 绑定；既有 transitions/reporter 直测 running→completed 用例按 3s 契约推进假时钟（断言不弱化，详见 fix-73B 报告）。OVERVIEW.md 版本说明顶部新增裸 `### Unreleased` 条目。
 - `2026-12-20`：派单 65-B（R2-G2 统一根治）：REQ-04 补 settings.read 失败降级验收与绑定（R2-G2-03）；REQ-08 补 relay-manager/entry 日志收敛验收与绑定（R2-G2-04），抽取 server/log-hygiene.ts 为本仓单一权威脱敏函数。OVERVIEW.md 版本说明新增 Unreleased 与 v0.1.12 条目。

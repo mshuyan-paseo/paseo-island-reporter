@@ -32,6 +32,10 @@
 
 ## 版本说明
 
+### Unreleased
+
+- 对齐 Paseo SDK `0.22.1`（`@getpaseo/plugin` devDep 与 `@getpaseo/client` runtime dep 精确 pin），并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`：上游 `0.22.1`（#14061）已在 `ws-outbound.aot.d.ts` 内联 `CompiledSchema` 本地接口，宿主编译器类型扫描不再需要该依赖（派单 76-B）。
+
 ### v0.1.14（2026-12-20）
 
 - 派单 73-B（含批注 2）：目标模式中间态零延迟静默，仅语义层根治、不加人为防抖延迟。`server/agent-fields.ts` 的 AgentLike 增加可选 metadata；`server/classify.ts` 新增防御性纯函数 `readActiveUnstalledGoal`（严格校验对象/字段类型，缺失或畸形返回 null 绝不抛错），目标模式全中间态（活跃未 stalled 的 idle+finished、loop running/waiting/resuming）零延迟分类 running，静默草稿返回 null，目标真正完成/stalled 停摆 0 延迟释放 completed，waiting/error 0ms 优先告警。批注 2 取消原 3s running→completed 确认窗：`server/transitions.ts`、`server/reporter.ts` 与既有单测相对 b202d99 零改动（已推送历史以追加干净提交还原，未 force push）。回归：`tests/fix73b.test.mjs` 16 用例仅层 1 零延迟（先红后绿，20 连跑 0 失败）。
