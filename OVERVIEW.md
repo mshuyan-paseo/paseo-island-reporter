@@ -31,7 +31,7 @@
 
 ## 版本说明
 
-### Unreleased
+### v0.1.13（2026-12-20）
 
 - 派单 65-B（R2-G2，C4）：`readConfig` 增加 try/catch 降级——`settings.read()` 是 RPC（SDK `settings.js` `defineRpc`），传输失败会 reject；现读取失败时保留上一份有效配置、打一条脱敏限长按失败次数节流的日志（对齐 dsh `SettingsGate` 的 `read_error` 语义），后续读取成功即恢复正常门控并清零。`index.server.ts` 的 `reporter.start()` 补 `.catch` 兜底，start 与设置变更回调零 unhandledRejection（R2-G2-03）。回归：`tests/fix65b.test.mjs`（注入 settings.read reject，还原真实 RPC 拒绝形状）。
 - 派单 65-B（R2-G2，C2）：抽取 `server/log-hygiene.ts` 为本仓单一权威脱敏函数（`redactSensitive`/`errorDetail`/`cappedDetail` 先脱敏再限长 200/`shouldLogFailure` 首条+每第10），`reporter.ts` 改用共享模块；`relay-manager.ts` 的 reconcile/start 失败日志与 `index.server.ts` 的 start catch 全部收敛到该模块（reconcile 连续失败节流、成功清零），不再裸打 `err.message`（R2-G2-04）。回归：`tests/fix65b.test.mjs`。
