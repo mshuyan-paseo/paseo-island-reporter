@@ -33,7 +33,7 @@
 
 ## 版本说明
 
-### Unreleased
+### v0.1.16（2026-12-20）
 
 - 派单 100-B（仅推 dev，不发版）：G1-09 本机自有 lean 连接 opt-in `projectless_workspaces`（`server/daemon.ts`，公开能力路径；真实 hello 帧捕获回归先红后绿），未来无项目工作区的主会话计入快照与告警、projectless 子会话仍排除；代报经 `hosts.client` 的远端能力上游边界在「能力与边界」如实注明。G1-10 `server/reporter.ts` 新增 `firstListSucceeded` 门控：启动期首次 fullList 失败且无订阅快照时，60s 心跳与设置回调跳过 POST（绝不发假 0，HA 保留上一运行期值），首次 fullList 成功（含已知为空）或首个订阅快照到达后恢复；start/stop 重置。既有场景 7 用例按新契约改写（断言不削弱），新增已知为空不门控锚用例。清单 `requirements.paseo` 升至 `>=0.22.0`；共享 `server/local-daemon-connection.ts` 经 sync-gates 同步 G1-14 严格限长（截断标记计入上限，≤maxLen）；门禁模板同步 check-log-sanitize 的 process.write 覆盖与 release 的 managed-install 强制。REQUIREMENTS REQ-02/REQ-05 验收与绑定同步。
 
