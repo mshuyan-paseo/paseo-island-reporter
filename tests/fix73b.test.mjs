@@ -1,15 +1,16 @@
-// Dispatch 73-B red baselines: goal-mode (session-workbench) intermediate rounds must never
-// notify "completed", and a generic 3s running->completed settle window must absorb transient
-// completions. These FAIL before the fix (semantic layer + settle layer).
+// Dispatch 73-B (annotation 2): goal-mode (session-workbench) unfinished intermediate states are
+// intercepted by classifyState with ZERO artificial delay; goal finished / waiting / error /
+// stalled all notify immediately. The 3s settle window was CANCELLED by annotation 2 — this file
+// contains layer-1 regressions only and asserts 0-delay alerting everywhere else.
 // Host contract (verified by dispatch): Paseo 0.22.0 agent_update / fullList entries carry the
 // full agent.metadata, so metadata["session-workbench-goal"] is readable on both paths.
 // Note: the SDK status enum is initializing/idle/running/error/closed (no "completed"); a truly
 // finished goal arrives as idle + attention finished + goal.active=false, which is what the
-// race test below feeds (dispatch 73-B §4.2.2 intent).
+// race test below feeds (dispatch 73-B §4.2 intent).
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { classifyState, readActiveUnstalledGoal } from '../server/classify.ts';
-import { SessionTracker, COMPLETED_SETTLE_MS } from '../server/transitions.ts';
+import { SessionTracker } from '../server/transitions.ts';
 import { createReporter, HEARTBEAT_MS } from '../server/reporter.ts';
 
 const tick = () => new Promise((r) => setImmediate(r));
@@ -19,7 +20,6 @@ const goal = (over = {}) => ({ active: true, archivedAt: null, ...over });
 const withGoal = (agent, g) => ({ ...agent, metadata: { 'session-workbench-goal': g } });
 const running = (id, over = {}) => ({ id, title: id, status: 'running', labels: {}, ...over });
 const finished = (id, over = {}) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, ...over });
-const read = (id) => ({ id, title: id, status: 'idle', labels: {} });
 
 // --- Layer 1: semantic classification ---------------------------------------------------------
 
@@ -93,9 +93,9 @@ test('73B malformed/missing goal metadata never throws and degrades to normal-se
   assert.deepEqual(readActiveUnstalledGoal(withGoal(finished('a'), goal({ loop: { state: 'running' } }))), { loopState: 'running' });
 });
 
-// --- Layer 2: tracker settle window -------------------------------------------------------------
+// --- Tracker: zero-delay semantics (original SessionTracker, no settle window) ------------------
 
-test('73B goal intermediate idle+finished holds running at 1s/10s/60s with zero transitions and no settle deadline', () => {
+test('73B goal intermediate idle+finished holds running at 1s/10s/60s with zero transitions', () => {
   const t = new SessionTracker();
   const g = goal({ loop: { state: 'running' } });
   t.reconcile([withGoal(running('a'), g)], T0);
@@ -103,118 +103,43 @@ test('73B goal intermediate idle+finished holds running at 1s/10s/60s with zero 
     const r = t.reconcile([withGoal(finished('a'), g)], T0 + dt);
     assert.equal(r.sessions[0].state, 'running', `dt=${dt}`);
     assert.deepEqual(r.transitions, [], `dt=${dt}`);
-    assert.equal(r.nextSettleAtMs, null, `dt=${dt}`);
     assert.equal(r.changed, false, `dt=${dt}`);
   }
 });
 
-test('73B goal completion race: active=true then active=false confirms exactly one completed after the 3s window', () => {
+test('73B goal completion race: active=true then active=false fires completed immediately (0 delay)', () => {
   const t = new SessionTracker();
   t.reconcile([withGoal(running('a'), goal({ loop: { state: 'running' } }))], T0);
   const mid = t.reconcile([withGoal(finished('a'), goal({ loop: { state: 'running' } }))], T0 + 1000);
   assert.equal(mid.sessions[0].state, 'running');
   assert.deepEqual(mid.transitions, []);
   const done = t.reconcile([withGoal(finished('a'), goal({ active: false }))], T0 + 2000);
-  assert.equal(done.sessions[0].state, 'running', 'still inside the window started at firstSeen');
-  assert.deepEqual(done.transitions, []);
-  // The settle window starts at the first raw-completed frame (active=false), not the semantic round end.
-  assert.equal(done.nextSettleAtMs, T0 + 2000 + COMPLETED_SETTLE_MS);
-  const confirmed = t.reconcile([withGoal(finished('a'), goal({ active: false }))], T0 + 5000);
-  assert.equal(confirmed.sessions[0].state, 'completed');
-  assert.equal(confirmed.transitions.length, 1);
-  assert.equal(confirmed.transitions[0].from, 'running');
-  assert.equal(confirmed.transitions[0].to, 'completed');
-  assert.equal(confirmed.nextSettleAtMs, null);
+  assert.equal(done.sessions[0].state, 'completed');
+  assert.equal(done.transitions.length, 1, 'no artificial delay: transition on the same reconcile');
+  assert.equal(done.transitions[0].from, 'running');
+  assert.equal(done.transitions[0].to, 'completed');
 });
 
-test('73B stalled goal releases completed after the 3s window', () => {
+test('73B stalled goal releases completed immediately (0 delay)', () => {
   const t = new SessionTracker();
   const stalled = goal({ loop: { state: 'stalled', reason: 'max_continuations' } });
   t.reconcile([running('a')], T0);
-  const mid = t.reconcile([withGoal(finished('a'), stalled)], T0 + 1000);
-  assert.equal(mid.sessions[0].state, 'running');
-  assert.deepEqual(mid.transitions, []);
-  const confirmed = t.reconcile([withGoal(finished('a'), stalled)], T0 + 4000);
-  assert.equal(confirmed.transitions.length, 1);
-  assert.equal(confirmed.transitions[0].to, 'completed');
-});
-
-test('73B transient completed->running within 3s: zero transitions, since preserved, pending cleared', () => {
-  const t = new SessionTracker();
-  t.reconcile([running('a')], T0);
-  const mid = t.reconcile([finished('a')], T0 + 1000);
-  assert.equal(mid.sessions[0].state, 'running');
-  assert.equal(mid.sessions[0].since, new Date(T0).toISOString());
-  assert.deepEqual(mid.transitions, []);
-  assert.equal(mid.nextSettleAtMs, T0 + 1000 + COMPLETED_SETTLE_MS);
-  const back = t.reconcile([running('a')], T0 + 2000);
-  assert.deepEqual(back.transitions, []);
-  assert.equal(back.nextSettleAtMs, null);
-  assert.equal(back.sessions[0].since, new Date(T0).toISOString());
-  const again = t.reconcile([finished('a')], T0 + 2500);
-  assert.deepEqual(again.transitions, []);
-  const viewed = t.reconcile([read('a')], T0 + 2800);
-  assert.deepEqual(viewed.transitions, []);
-  assert.equal(viewed.sessions.length, 0);
-  assert.equal(viewed.nextSettleAtMs, null);
-});
-
-test('73B transient completed->waiting/error inside the window alerts immediately (0ms)', () => {
-  for (const [agent, state] of [
-    [{ ...finished('a'), requiresAttention: true, attentionReason: 'permission' }, 'waiting'],
-    [{ ...finished('a'), status: 'error' }, 'error'],
-  ]) {
-    const t = new SessionTracker();
-    t.reconcile([running('a')], T0);
-    t.reconcile([finished('a')], T0 + 1000);
-    const r = t.reconcile([agent], T0 + 1500);
-    assert.equal(r.transitions.length, 1);
-    assert.equal(r.transitions[0].to, state);
-    assert.equal(r.nextSettleAtMs, null);
-  }
-});
-
-test('73B completed->null (viewed) inside the window drops silently and clears the deadline', () => {
-  const t = new SessionTracker();
-  t.reconcile([running('a')], T0);
-  t.reconcile([finished('a')], T0 + 1000);
-  const r = t.reconcile([read('a')], T0 + 1500);
-  assert.deepEqual(r.transitions, []);
-  assert.equal(r.sessions.length, 0);
-  assert.equal(r.nextSettleAtMs, null);
-});
-
-test('73B non-running prev states and boot seed are unaffected by the settle window', () => {
-  const t = new SessionTracker();
-  const seed = t.reconcile([finished('a')], T0);
-  assert.equal(seed.sessions[0].state, 'completed');
-  assert.deepEqual(seed.transitions, []);
-  assert.equal(seed.nextSettleAtMs, null);
-  const t2 = new SessionTracker();
-  t2.reconcile([{ ...finished('a'), requiresAttention: true, attentionReason: 'permission' }], T0);
-  const r = t2.reconcile([finished('a')], T0 + 100);
-  assert.equal(r.transitions.length, 1, 'waiting->completed stays immediate');
+  const r = t.reconcile([withGoal(finished('a'), stalled)], T0 + 1000);
+  assert.equal(r.transitions.length, 1);
   assert.equal(r.transitions[0].to, 'completed');
 });
 
-test('73B completedSettleMs option is honored and earliest deadline wins across sessions', () => {
-  const t = new SessionTracker({ completedSettleMs: 500 });
-  t.reconcile([running('a'), running('b')], T0);
-  const r1 = t.reconcile([finished('a'), running('b')], T0 + 1000);
-  assert.equal(r1.nextSettleAtMs, T0 + 1500);
-  const r2 = t.reconcile([finished('a'), finished('b')], T0 + 1200);
-  assert.equal(r2.nextSettleAtMs, T0 + 1500, 'earliest deadline kept');
-  const r3 = t.reconcile([finished('a'), finished('b')], T0 + 1500);
-  assert.equal(r3.transitions.length, 1);
-  assert.equal(r3.transitions[0].agent_id, 'a');
-  assert.equal(r3.nextSettleAtMs, T0 + 1700);
-  const r4 = t.reconcile([finished('a'), finished('b')], T0 + 1700);
-  assert.equal(r4.transitions.length, 1);
-  assert.equal(r4.transitions[0].agent_id, 'b');
-  assert.equal(r4.nextSettleAtMs, null);
+test('73B non-goal running->completed keeps the existing immediate 0-delay transition', () => {
+  const t = new SessionTracker();
+  t.reconcile([running('a')], T0);
+  const r = t.reconcile([finished('a')], T0 + 5000);
+  assert.equal(r.transitions.length, 1);
+  assert.equal(r.transitions[0].from, 'running');
+  assert.equal(r.transitions[0].to, 'completed');
+  assert.equal(r.sessions[0].since, new Date(T0 + 5000).toISOString());
 });
 
-// --- Reporter end-to-end with fake clock ---------------------------------------------------------
+// --- Reporter end-to-end with fake clock: zero-delay alerting -------------------------------------
 
 function fakeTimers() {
   const timeouts = new Map();
@@ -226,16 +151,8 @@ function fakeTimers() {
     setInterval(fn, ms) { const h = ++id; intervals.set(h, { fn, ms }); return h; },
     clearInterval(h) { intervals.delete(h); },
     flushTimeouts() { const fns = [...timeouts.values()].map((t) => t.fn); timeouts.clear(); fns.forEach((fn) => fn()); },
-    fireTimeout(ms) {
-      const fns = [];
-      for (const [h, t] of [...timeouts.entries()]) {
-        if (t.ms === ms) { timeouts.delete(h); fns.push(t.fn); }
-      }
-      fns.forEach((fn) => fn());
-    },
     fireInterval(ms) { [...intervals.values()].filter((i) => i.ms === ms).forEach((i) => i.fn()); },
     pendingTimeouts: () => timeouts.size,
-    pendingDelays: () => [...timeouts.values()].map((t) => t.ms),
   };
 }
 
@@ -245,7 +162,7 @@ function harness(initialAgents) {
   const calls = [];
   const timers = fakeTimers();
   let nowMs = T0;
-  let current = { status: 'ready', revision: 'r1', values: { enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'x', relayHosts: '' } };
+  const current = { status: 'ready', revision: 'r1', values: { enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'x', relayHosts: '' } };
   const settings = { read: async () => current, subscribe: () => () => {} };
   const daemon = {
     api: {
@@ -295,21 +212,18 @@ test('73B reporter: goal intermediate rounds produce zero completion POSTs at 1s
   h.reporter.stop();
 });
 
-test('73B reporter: goal completion race emits exactly one completed alert_token after the 3s window', async () => {
+test('73B reporter: goal completion race emits exactly one completed alert_token immediately (0 delay)', async () => {
   const h = harness([withGoal(running('a'), goal({ loop: { state: 'running' } }))]);
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
   h.upsert(withGoal(finished('a'), goal({ loop: { state: 'running' } })));
   await tick();
+  assert.equal(h.states().length, 1, 'intermediate round: no alert');
   h.setNow(T0 + 1000);
   h.upsert(withGoal(finished('a'), goal({ active: false })));
   await tick();
-  assert.equal(h.states().length, 1, 'no alert inside the window');
-  h.setNow(T0 + 5000);
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
-  await tick();
-  assert.equal(h.states().length, 2, 'exactly one confirmed completion POST');
+  assert.equal(h.states().length, 2, 'confirmed completion POSTs on the same update, no settle delay');
   const token = h.states()[1].body.attributes.alert_token;
   assert.notEqual(token, '');
   assert.equal(h.states()[1].body.attributes.sessions[0].state, 'completed');
@@ -319,7 +233,7 @@ test('73B reporter: goal completion race emits exactly one completed alert_token
   h.reporter.stop();
 });
 
-test('73B reporter: stalled goal releases a completed alert after the 3s window', async () => {
+test('73B reporter: stalled goal releases a completed alert immediately (0 delay)', async () => {
   const stalled = goal({ loop: { state: 'stalled', reason: 'max_continuations' } });
   const h = harness([running('a')]);
   await h.reporter.start();
@@ -327,11 +241,7 @@ test('73B reporter: stalled goal releases a completed alert after the 3s window'
   await tick();
   h.upsert(withGoal(finished('a'), stalled));
   await tick();
-  assert.equal(h.states().length, 1);
-  h.setNow(T0 + 3000);
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
-  await tick();
-  assert.equal(h.states().length, 2);
+  assert.equal(h.states().length, 2, 'stalled alerts without any window');
   assert.notEqual(h.states()[1].body.attributes.alert_token, '');
   assert.equal(h.states()[1].body.attributes.sessions[0].state, 'completed');
   h.reporter.stop();
@@ -371,45 +281,16 @@ test('73B reporter: waiting/error during goal mode alert immediately (0ms)', asy
   }
 });
 
-test('73B reporter: non-goal running->completed->running within 3s posts zero alerts; ->read drops silently', async () => {
+test('73B reporter: non-goal running->completed keeps immediate 0-delay alert', async () => {
   const h = harness([running('a')]);
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
   h.upsert(finished('a'));
   await tick();
-  assert.equal(h.states().length, 1, 'transient completion suppressed');
-  h.setNow(T0 + 1000);
-  h.upsert(running('a'));
-  await tick();
-  assert.equal(h.states().length, 1, 'recovery inside window: zero POST');
-  h.upsert(finished('a'));
-  await tick();
-  h.setNow(T0 + 2000);
-  h.upsert(read('a'));
-  await tick();
-  assert.equal(h.states().length, 1, 'viewed inside window: no alert');
-  h.timers.flushTimeouts();
-  await tick();
-  const last = h.states()[h.states().length - 1];
-  assert.equal(last.body.state, '0');
-  assert.equal(last.body.attributes.alert_token, '');
+  assert.equal(h.states().length, 2, 'normal completion still flushes immediately');
+  assert.notEqual(h.states()[1].body.attributes.alert_token, '');
+  assert.equal(h.states()[1].body.attributes.sessions[0].state, 'completed');
+  assert.equal(h.timers.pendingTimeouts(), 0, 'no settle/debounce timer left behind');
   h.reporter.stop();
-});
-
-test('73B reporter: stop() clears the settle timer, advancing the clock afterwards posts nothing', async () => {
-  const h = harness([running('a')]);
-  await h.reporter.start();
-  h.timers.flushTimeouts();
-  await tick();
-  h.upsert(finished('a'));
-  await tick();
-  assert.ok(h.timers.pendingDelays().includes(COMPLETED_SETTLE_MS), 'settle timer pending before stop');
-  const before = h.calls.length;
-  h.reporter.stop();
-  assert.equal(h.timers.pendingTimeouts(), 0, 'no pending timers after stop');
-  h.setNow(T0 + 60000);
-  h.timers.flushTimeouts();
-  await tick();
-  assert.equal(h.calls.length, before, 'zero POST after stop even past the settle deadline');
 });

@@ -32,18 +32,19 @@
 - 原始需求：会话进入待确认/出错/已完成时灵动岛只震一次；失败重试期间若会话已被查看/恢复，不得迟到误震；后发快照不得覆盖先发。
 - 验收场景与真实宿主契约：
   1. 告警立即取消去抖、单快照携带 alert_token；在途新告警只标 dirty 待补发；回退到已确认令牌。
-  2. 目标模式中间态不发完成通知（派单 73-B）：`metadata["session-workbench-goal"]` 活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑（loop running/waiting/resuming）一律分类 running，0 完成通知；静默草稿目标（无 loop、无 attention）返回 null 不占灵动岛；stalled 目标解除抑制按 completed 提醒人工介入；waiting/error 优先于目标抑制 0ms 告警；畸形/缺失 metadata 不抛错、按普通会话降级。宿主契约：Paseo 0.22.0 `agent_update` 与 `fullList` 的 agent 均携带完整 metadata。
-  3. 通用瞬态抗抖（派单 73-B）：running→completed 须 3s 确认窗（`COMPLETED_SETTLE_MS`），窗内维持 running（保留 since、0 transition、0 额外 POST），到期精准 1 次 completed+alert_token；窗内回 running/已读/消失立即取消（0 告警），变 waiting/error 0ms 立即告警；waiting/error 与非 running→completed 路径行为不变；stop() 清零 settleTimer 零残留。
+  2. 目标模式中间态零延迟静默（派单 73-B）：`metadata["session-workbench-goal"]` 活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑（loop running/waiting/resuming）一律分类 running，0 完成通知、0 额外 POST；静默草稿目标（无 loop、无 attention）返回 null 不占灵动岛；畸形/缺失 metadata 不抛错、按普通会话降级。宿主契约：Paseo 0.22.0 `agent_update` 与 `fullList` 的 agent 均携带完整 metadata。
+  3. 零人为延迟（派单 73-B 批注 2 取消 3s 确认窗）：目标真正完成（active=false/已归档）、彻底 stalled 停摆、待审批、出错均 0 延迟通知；非目标会话 running→completed 保持既有 0 延迟立即告警；`server/transitions.ts`、`server/reporter.ts` 与既有单测相对 b202d99 零改动。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/reporter.test.mjs` :: `single-flight: a new alert during an in-flight POST does not issue a concurrent POST and is re-sent after it settles, preserving the new unconfirmed token`
   - `tests/reporter.test.mjs` :: `failed alert then session viewed during backoff rolls alert_token back to the confirmed empty token (no late vibration)`
   - `tests/fix73b.test.mjs` :: `73B goal intermediate rounds classify running for every loop state (undefined/running/waiting/resuming)`
   - `tests/fix73b.test.mjs` :: `73B malformed/missing goal metadata never throws and degrades to normal-session classification`
-  - `tests/fix73b.test.mjs` :: `73B reporter: goal completion race emits exactly one completed alert_token after the 3s window`
+  - `tests/fix73b.test.mjs` :: `73B reporter: goal completion race emits exactly one completed alert_token immediately (0 delay)`
   - `tests/fix73b.test.mjs` :: `73B reporter: silent draft goal never occupies the island`
   - `tests/fix73b.test.mjs` :: `73B reporter: waiting/error during goal mode alert immediately (0ms)`
-  - `tests/fix73b.test.mjs` :: `73B reporter: stop() clears the settle timer, advancing the clock afterwards posts nothing`
+  - `tests/fix73b.test.mjs` :: `73B reporter: stalled goal releases a completed alert immediately (0 delay)`
+  - `tests/fix73b.test.mjs` :: `73B reporter: non-goal running->completed keeps immediate 0-delay alert`
 
 ### REQ-04：设置门控（enabled/haUrl/haToken）
 - 状态：`active`
@@ -120,6 +121,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 73-B 批注 2：取消 3s running→completed 确认防抖窗（不人为制造完成延迟），仅保留层 1 语义拦截；追加干净提交还原 `server/transitions.ts`/`server/reporter.ts`/既有单测至 b202d99 原样（严禁 force push），`tests/fix73b.test.mjs` 重写为仅层 1 零延迟回归（16 用例），REQ-03 验收与绑定同步更新。
 - `2026-12-20`：派单 73-B：REQ-03 增补目标模式中间态不发完成通知与 3s 瞬态确认窗验收场景及 `tests/fix73b.test.mjs` 绑定；既有 transitions/reporter 直测 running→completed 用例按 3s 契约推进假时钟（断言不弱化，详见 fix-73B 报告）。OVERVIEW.md 版本说明顶部新增裸 `### Unreleased` 条目。
 - `2026-12-20`：派单 65-B（R2-G2 统一根治）：REQ-04 补 settings.read 失败降级验收与绑定（R2-G2-03）；REQ-08 补 relay-manager/entry 日志收敛验收与绑定（R2-G2-04），抽取 server/log-hygiene.ts 为本仓单一权威脱敏函数。OVERVIEW.md 版本说明新增 Unreleased 与 v0.1.12 条目。
 - `2026-12-20`：依 R20/派单 51-B 首次建立本档案；REQ-01…05 为历史需求忠实还原（待用户核对），REQ-06 源自派单 31A，REQ-07…09 绑定 51-B 修复（commit 75373f7，dev）。

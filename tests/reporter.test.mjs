@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, FALLBACK_TICK_MS, SNAPSHOT_RETRY_DELAYS_MS, CONNECT_RETRY_DELAYS_MS } from '../server/reporter.ts';
-import { COMPLETED_SETTLE_MS } from '../server/transitions.ts';
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -302,12 +301,6 @@ test('alert into completed cancels debounce and posts ONE snapshot with a non-em
   assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'normal add debounced');
   h.upsert(completed('a'));
   await tick();
-  // 73-B: running->completed is held for the 3s settle window; no alert POST yet.
-  assert.equal(h.states().length, 1, 'no alert POST inside the settle window');
-  assert.ok(h.timers.pendingDelays().includes(COMPLETED_SETTLE_MS), 'settle deadline scheduled');
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
-  await tick();
   assert.equal(h.timers.pendingTimeouts(), 0, 'alert cancelled the pending debounce');
   assert.equal(h.states().length, 2, 'exactly one immediate snapshot for the alert');
   const alertToken = h.states()[1].body.attributes.alert_token;
@@ -346,11 +339,6 @@ test('alert transition cancels the pending debounce and posts a single snapshot 
   assert.equal(h.calls.length, 0);
   h.upsert(completed('a'));
   await tick();
-  // 73-B: confirm after the 3s settle window, then the alert flush cancels the debounce.
-  assert.equal(h.states().length, 0, 'no POST inside the settle window');
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
-  await tick();
   assert.equal(h.timers.pendingTimeouts(), 0, 'pending debounce cancelled by the alert flush');
   assert.equal(h.states().length, 1, 'one immediate snapshot');
   assert.notEqual(h.states()[0].body.attributes.alert_token, '');
@@ -374,11 +362,6 @@ test('non-alert changes (running add/remove and completed->idle read) keep the 1
   assert.equal(h.states().length, 2);
   assert.equal(h.states()[1].body.state, '1');
   h.upsert(completed('a'));
-  await tick();
-  // 73-B: settle window first, then the confirmed alert flushes immediately.
-  assert.equal(h.states().length, 2, 'no alert inside the settle window');
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
   await tick();
   assert.equal(h.states().length, 3, 'alert flushes immediately');
   const alertToken = h.states()[2].body.attributes.alert_token;
@@ -406,11 +389,6 @@ test('failed alert snapshot backs off 3s/8s/15s keeping the same alert_token whi
   assert.equal(h.states().length, 1, 'boot snapshot ok');
   mode = 'fail';
   h.upsert(completed('a'));
-  await tick();
-  // 73-B: the alert only exists after the 3s settle confirmation.
-  assert.equal(h.states().length, 1, 'suppressed inside the window');
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
   await tick();
   const alertToken = h.states()[1].body.attributes.alert_token;
   assert.notEqual(alertToken, '');
@@ -446,10 +424,6 @@ test('failed alert then session viewed during backoff rolls alert_token back to 
   mode = 'fail';
   h.upsert(completed('a'));
   await tick();
-  // 73-B: confirm the alert after the settle window so the failure/backoff path is exercised.
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
-  await tick();
   assert.notEqual(h.states()[1].body.attributes.alert_token, '');
   assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]]);
   h.upsert(read('a'));
@@ -474,10 +448,6 @@ test('failed alert then recovery to running during backoff rolls alert_token bac
   mode = 'fail';
   h.upsert(completed('a'));
   await tick();
-  // 73-B: confirm the alert after the settle window so the failure/backoff path is exercised.
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
-  await tick();
   assert.deepEqual(h.timers.pendingDelays(), [SNAPSHOT_RETRY_DELAYS_MS[0]]);
   h.upsert(running('a'));
   await tick();
@@ -500,10 +470,6 @@ test('failed alert after a prior confirmed alert rolls back to that prior confir
   await tick();
   h.upsert(completed('a'));
   await tick();
-  // 73-B: first alert confirmed after the settle window.
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
-  await tick();
   const t1 = h.states()[1].body.attributes.alert_token;
   assert.notEqual(t1, '');
   h.upsert(running('a'));
@@ -512,10 +478,6 @@ test('failed alert after a prior confirmed alert rolls back to that prior confir
   assert.equal(h.states()[2].body.attributes.alert_token, t1, 'normal change keeps the confirmed token');
   mode = 'fail';
   h.upsert(completed('a'));
-  await tick();
-  // 73-B: second alert confirmed after its own settle window.
-  h.setNow(Date.parse('2026-12-18T10:00:06Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
   await tick();
   const t2 = h.states()[3].body.attributes.alert_token;
   assert.notEqual(t2, '');
@@ -551,10 +513,6 @@ test('single-flight: a new alert during an in-flight POST does not issue a concu
   assert.equal(h.states().length, 1, 'POST#1 in flight');
   assert.equal(h.states()[0].body.attributes.alert_token, '', 'boot snapshot token empty');
   h.upsert(completed('a'));
-  await tick();
-  // 73-B: confirm inside the settle window while POST#1 is still in flight.
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
   await tick();
   assert.equal(h.states().length, 1, 'no concurrent second POST while first in flight');
   assert.equal(h.timers.pendingTimeouts(), 0, 'alert cancelled debounce; single-flight holds the re-send');
@@ -688,10 +646,6 @@ test('stop clears pending snapshot retry and issues no POST afterwards', async (
   h.timers.flushTimeouts();
   await tick();
   h.upsert(completed('a'));
-  await tick();
-  // 73-B: confirm the alert (fails) so a snapshot retry is pending before stop.
-  h.setNow(Date.parse('2026-12-18T10:00:03Z'));
-  h.timers.fireTimeout(COMPLETED_SETTLE_MS);
   await tick();
   assert.ok(h.timers.pendingTimeouts() > 0, 'snapshot retry pending before stop');
   const before = h.calls.length;
