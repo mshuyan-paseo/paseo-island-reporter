@@ -22,9 +22,13 @@
 - 原始需求：灵动岛只统计用户主会话，本机与跨主机子会话、背景、已归档、已关闭一律不计数。
 - 验收场景与真实宿主契约：
   1. 跨主机子会话 upsert 绝不进入快照/计数。
+  2. projectless 覆盖（派单 100-B G1-09）：本机自有 lean 连接经公开能力路径 opt-in `projectless_workspaces`（真实 hello 帧捕获断言），未来无项目工作区的主会话计入快照并正常告警；projectless 子会话（parent 信号）仍排除。全部读取（fullList + 目录订阅）走同一 opted-in 连接，无观察/读取不对称；代报实例经 hosts.client 的远端连接能力由宿主控制，仍为上游边界（OVERVIEW 如实注明）。宿主契约：未 opt-in 客户端收不到 projectless 条目且其 agent_update upsert 被降级为 remove（COMPAT v0.22.0）。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/reporter.test.mjs` :: `cross-host child upsert is never reported`
+  - `tests/g1-09-projectless.test.mjs` :: `G1-09: connectLocalDaemon hello advertises the projectless_workspaces opt-in`
+  - `tests/reporter.test.mjs` :: `G1-09: projectless main session is counted and alerts normally`
+  - `tests/reporter.test.mjs` :: `G1-09: projectless sub-session (parent label) is still excluded from counting`
 
 ### REQ-03：告警令牌单请求原子送达与回滚防误震
 - 状态：`active`
@@ -64,9 +68,13 @@
 - 原始需求：订阅/路由断开时灵动岛不显示假 0，保留最近已知会话数，恢复后自动重建订阅。
 - 验收场景与真实宿主契约：
   1. 运行期路由丢失心跳重发最近已知数；回退 tick 重建订阅带退避。
+  2. 启动期不假 0（派单 100-B G1-10）：连接成功但首次 fullList 失败且无订阅快照时，`firstListSucceeded=false`，60s 心跳与设置回调一律跳过 POST（HA 保留上一运行期值，优于假 0）；首次 fullList 成功（含已知为空）或首个订阅快照到达后恢复正常上报；start/stop 重置标志。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/reporter.test.mjs` :: `mid-run route loss keeps the last known session count (never a false 0) until recovery`
+  - `tests/reporter.test.mjs` :: `fullList RPC error is caught, logged, and never posts a false 0 before the first list succeeds`
+  - `tests/reporter.test.mjs` :: `G1-10: startup fullList failure gates heartbeat AND settings-callback snapshots; recovery reports normally`
+  - `tests/reporter.test.mjs` :: `G1-10: a successful first list with zero sessions still heartbeats a true 0 (no over-gating)`
 
 ### REQ-06：relayHosts 代报与单一写入方
 - 状态：`active`
@@ -121,6 +129,7 @@
 
 ## 需求变更记录
 
+- `2026-12-20`：派单 100-B（G1-09/G1-10，仅推 dev 不发版）。G1-09：server/daemon.ts 自有 lean 连接 opt-in projectless_workspaces（公开能力路径，真实 hello 捕获先红后绿），REQ-02 新增验收场景 2 与 3 条绑定；代报经 hosts.client 的上游边界在 OVERVIEW 如实注明。G1-10：server/reporter.ts 新增 firstListSucceeded 门控，启动期首拉失败时心跳/设置回调不发假 0 快照，REQ-05 新增验收场景 2 与 3 条绑定（含已知为空不门控的锚用例）；既有场景 7 用例按新契约改写（断言不削弱）。清单 requirements.paseo 升至 >=0.22.0；共享 local-daemon-connection.ts 经 sync-gates --apply 同步 G1-14 严格限长（标记计入上限）；门禁模板同步 check-log-sanitize process.write 覆盖与 release managed-install 强制。依据 artifacts/optimize-check-97/audit-98-g1.md §4 与 paseo-island/dispatch-100b-cho-reporter.md。
 - `2026-12-20`：派单 76-B：对齐 Paseo SDK `0.22.1` 并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`（上游 #14061 已内联 `CompiledSchema` 类型）；REQ-03 宿主契约版本叙述同步 `0.22.1`（metadata 契约行为不变，公司-pc 真实 0.22.1 宿主门禁全绿）。
 - `2026-12-20`：派单 73-B 批注 2：取消 3s running→completed 确认防抖窗（不人为制造完成延迟），仅保留层 1 语义拦截；追加干净提交还原 `server/transitions.ts`/`server/reporter.ts`/既有单测至 b202d99 原样（严禁 force push），`tests/fix73b.test.mjs` 重写为仅层 1 零延迟回归（16 用例），REQ-03 验收与绑定同步更新。
 - `2026-12-20`：派单 73-B：REQ-03 增补目标模式中间态不发完成通知与 3s 瞬态确认窗验收场景及 `tests/fix73b.test.mjs` 绑定；既有 transitions/reporter 直测 running→completed 用例按 3s 契约推进假时钟（断言不弱化，详见 fix-73B 报告）。OVERVIEW.md 版本说明顶部新增裸 `### Unreleased` 条目。

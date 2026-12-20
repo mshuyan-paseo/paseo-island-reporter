@@ -126,6 +126,12 @@ export function createReporter(deps: ReporterDeps) {
   // overtake an earlier one (no out-of-order overwrite).
   let snapshotInFlight = false;
   let snapshotDirty = false;
+  // G1-10 (dispatch 100-B): distinguishes "no known session count yet" (startup first fullList
+  // failed and no subscription snapshot has arrived) from "known empty". While false, postSnapshot
+  // skips so the 60s heartbeat / settings callback cannot emit a false 0 over HA's last known
+  // value. Set by the first successful fullList OR the first subscription snapshot arrival;
+  // reset on start()/stop().
+  let firstListSucceeded = false;
 
   const base = () => config.haUrl.replace(/\/+$/, "");
   const canReport = () => !stopped && config.enabled && !!base() && !!config.haToken && !!serverId;
@@ -171,7 +177,7 @@ export function createReporter(deps: ReporterDeps) {
   }
 
   async function postSnapshot(): Promise<void> {
-    if (!canReport()) return;
+    if (!canReport() || !firstListSucceeded) return;
     if (snapshotInFlight) {
       snapshotDirty = true;
       return;
@@ -292,6 +298,7 @@ export function createReporter(deps: ReporterDeps) {
       if (stopped) return;
       agents.clear();
       for (const [id, agent] of collected) agents.set(id, agent);
+      firstListSucceeded = true; // G1-10: a completed full list is a known count (even when empty)
       recompute();
     } catch (err) {
       // A transient RPC error must not become an uncaught rejection or block the heartbeat /
@@ -341,6 +348,7 @@ export function createReporter(deps: ReporterDeps) {
         snapshot: () => {
           subHealthy = true;
           resubDelay = 5000;
+          firstListSucceeded = true; // G1-10: the directory snapshot proves a live list surface
           void fullList();
         },
         update: (message) => applyUpdate(message as { type?: string; payload?: unknown }),
@@ -465,6 +473,7 @@ export function createReporter(deps: ReporterDeps) {
   }
 
   async function start(): Promise<void> {
+    firstListSucceeded = false; // G1-10: every start begins with no known count
     serverId = await readServerId();
     slug = serverId ? hostSlug(serverId) : "";
     reporterId = deps.reporterServerId?.trim() || serverId;
@@ -480,6 +489,7 @@ export function createReporter(deps: ReporterDeps) {
 
   function stop(): void {
     stopped = true;
+    firstListSucceeded = false; // G1-10: stop drops the known-count gate with the rest of the state
     removeSettingsListener();
     clearConnectRetry();
     clearSnapshotRetry();

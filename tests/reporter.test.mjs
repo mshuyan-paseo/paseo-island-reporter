@@ -608,9 +608,9 @@ test('startup connect keeps retrying at the 30s cap and stop clears the pending 
   assert.equal(h.states().length, 0);
 });
 
-// --- Scenario 7: fullList RPC error is caught and does not block heartbeat / subscription ------
+// --- Scenario 7: fullList RPC error is caught; G1-10 gates false-0 POSTs until first list success --
 
-test('fullList RPC error is caught, logged, and does not block heartbeat or subscription rebuild', async () => {
+test('fullList RPC error is caught, logged, and never posts a false 0 before the first list succeeds', async () => {
   const unhandled = [];
   const onUnhandled = (reason) => unhandled.push(reason);
   process.on('unhandledRejection', onUnhandled);
@@ -622,7 +622,9 @@ test('fullList RPC error is caught, logged, and does not block heartbeat or subs
     assert.ok(h.timers.pendingIntervals().includes(HEARTBEAT_MS), 'heartbeat still established');
     h.timers.fireInterval(HEARTBEAT_MS);
     await tick();
-    assert.equal(h.states().length, 1, 'heartbeat posted despite the fullList failure');
+    // G1-10 (dispatch 100-B): startup fullList failure leaves NO known session count; the heartbeat
+    // timer stays armed but must not POST a false 0 (HA keeps the previous run's value instead).
+    assert.equal(h.states().length, 0, 'heartbeat must not post a false 0 while no list has succeeded');
     h.snapshot();
     await tick();
     h.timers.flushTimeouts();
@@ -636,6 +638,83 @@ test('fullList RPC error is caught, logged, and does not block heartbeat or subs
   } finally {
     process.off('unhandledRejection', onUnhandled);
   }
+});
+
+// --- G1-10 (dispatch 100-B): startup first-list gate ---------------------------------------------
+
+test('G1-10: startup fullList failure gates heartbeat AND settings-callback snapshots; recovery reports normally', async () => {
+  const h = harness([running('a')], { listFailTimes: 1 });
+  await h.reporter.start();
+  await tick();
+  assert.equal(h.states().length, 0, 'no POST before the first successful list');
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states().length, 0, 'heartbeat gated while no list has succeeded');
+  // A settings save during the blind window must not emit a false 0 either.
+  h.settings.set({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc', relayHosts: '' });
+  await tick();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 0, 'settings callback must not emit a false 0 snapshot');
+  // Recovery: the subscription snapshot triggers a successful fullList.
+  h.snapshot();
+  await tick();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 1, 'recovery posts the real snapshot');
+  assert.equal(h.states()[0].body.state, '1');
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states().length, 2, 'heartbeat resumes after the first successful list');
+  h.reporter.stop();
+});
+
+test('G1-10: a successful first list with zero sessions still heartbeats a true 0 (no over-gating)', async () => {
+  const h = harness([]);
+  await h.reporter.start();
+  await tick();
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states().length, 1, 'known-empty is a real 0, not a false 0');
+  assert.equal(h.states()[0].body.state, '0');
+  h.reporter.stop();
+});
+
+// --- G1-09 (dispatch 100-B): projectless coverage via the opted-in lean connection ---------------
+// Host contract (audit 98-G1 §1.1, pinned 0.22.1 SDK): with projectless_workspaces opted in, the
+// host sends projectless agents as full list entries / upserts; without the opt-in it filters them
+// (upsert downgraded to remove). The opt-in itself is proven by the REAL hello capture in
+// tests/g1-09-projectless.test.mjs; these regressions prove counting/alerting handles projectless
+// sessions faithfully (main counted + alerts, sub-session still excluded).
+
+test('G1-09: projectless main session is counted and alerts normally', async () => {
+  const h = harness([running('pl-main')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states()[0].body.state, '1', 'projectless main session counted');
+  h.upsert(completed('pl-main'));
+  await tick();
+  const last = h.states()[h.states().length - 1];
+  assert.equal(last.body.state, '1');
+  assert.ok(last.body.attributes.alert_token, 'completion alert rides the snapshot atomically');
+  assert.equal(last.body.attributes.sessions[0].id, 'pl-main');
+  h.reporter.stop();
+});
+
+test('G1-09: projectless sub-session (parent label) is still excluded from counting', async () => {
+  const h = harness([running('pl-main')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  h.upsert({ id: 'pl-child', title: 'pl-child', status: 'running', labels: { 'paseo.parent-agent-id': 'pl-main' } });
+  await tick();
+  h.timers.flushTimeouts();
+  await tick();
+  const last = h.states()[h.states().length - 1];
+  assert.equal(last.body.state, '1', 'projectless child never counted');
+  assert.ok(!JSON.stringify(last.body.attributes).includes('pl-child'), 'child absent from snapshot attributes');
+  h.reporter.stop();
 });
 
 // --- stop hygiene -----------------------------------------------------------------------------

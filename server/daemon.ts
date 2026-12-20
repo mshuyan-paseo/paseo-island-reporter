@@ -63,6 +63,15 @@ export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaem
       clientType: "cli",
       connectTimeoutMs: 8000,
       reconnect: { enabled: true },
+      // G1-09 (dispatch 100-B): opt into projectless workspaces on the reporter's OWN lean
+      // connection so future projectless main sessions enter the snapshot/count/alert surface.
+      // Public capability path: the lean hello merges {...DEFAULT_CLIENT_CAPABILITIES,
+      // ...config.capabilities}; without the opt-in the host filters projectless entries and
+      // downgrades their agent_update upserts to remove (COMPAT v0.22.0). All reporter reads
+      // (fullList + directory subscription) go through this one connection, so the opt-in has
+      // no observe/read asymmetry. Relay instances route via hosts.client (remote connection
+      // capabilities are host-controlled) and remain an upstream boundary — see OVERVIEW.
+      capabilities: { projectless_workspaces: true },
       ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
       ...(isOwner ? { transportFactory: ipcTransport(endpoint) } : {}),
     });

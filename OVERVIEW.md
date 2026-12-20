@@ -4,12 +4,12 @@
 
 ## 工作方式
 
-- 通过官方 `agents.list({ subscribe: {} })` 目录订阅监听本机代理更新；断线重连后按全量快照对账，订阅出错时回退到周期巡检并带退避重建订阅。
+- 通过官方 `agents.list({ subscribe: {} })` 目录订阅监听本机代理更新；断线重连后按全量快照对账，订阅出错时回退到周期巡检并带退避重建订阅。本机自有 lean 连接已 opt-in `projectless_workspaces` 能力（0.22.0 起落地、按客户端能力门控）：未来无项目工作区的主会话同样计入快照与告警，projectless 子会话仍按 parent 信号排除；全部读取走同一 opted-in 连接，无观察/读取不对称。
 - 代报（relayHosts）：为每台配置的主机创建一个独立上报实例，经官方 `hosts.client(serverId)`（本机守护进程 openHostRoute 路由）连接目标主机目录，写入 `sensor.paseo_island_<目标主机 slug>`；haUrl/haToken/enabled 沿用本机设置，hostLabel 用配置里的显示名。路由获取失败与本机连接失败走同一套 2s/5s/10s/30s 有界退避重连，期间不向 HA 写入任何状态；路由建立后断开由 SDK 路由传输自动重开路由恢复，恢复前心跳只重发最近一次已知会话数，绝不误报 0。设置变更即时增删实例（显示名变化重启对应实例）；本机 serverId 不会被代报（同一传感器单一写入方）。
 - 主会话判定：快照父字段 `parentAgentId` 为空，且 labels 中既无 `paseo.parent-agent-id` 也无 `paseo.parent-server-id`（任一信号存在即为子会话，含父会话在别的主机的跨主机子会话），且非 background、未归档、非 closed。
 - 状态判定（一个会话只归一类，优先级 待确认 > 出错 > 运行中 > 已完成）：待确认＝有待处理权限，或 requiresAttention 且 attentionReason 为 permission；出错＝status 为 error，或 requiresAttention 且 attentionReason 为 error；运行中＝running/initializing，或 idle 但 waitingOn 大于 0（waitingOn 缺省时回退 backgroundWork 的 runningCount/count）；已完成＝idle 且无等待任务、requiresAttention 且 attentionReason 为 finished（用户在 Paseo 查看后由宿主清除）。其余（空闲已读、closed）不计为活跃。
 - 目标模式判定（派单 73-B）：读取 agent.metadata["session-workbench-goal"]（防御性纯函数，畸形/缺失一律降级为普通会话、绝不抛错）。目标活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑/等待子任务/跨 Provider 接力（loop.state 为 running/waiting/resuming）一律归运行中，零延迟拦截完成通知；用户仅静默存草稿（无 loop、无 attention）不计为活跃、不占灵动岛；目标真正完成（active=false/已归档）或彻底 stalled 停摆按已完成 0 延迟提醒（stalled 需人工介入）。待确认/出错始终优先于目标模式抑制、0ms 告警；非目标会话状态判定与告警时延完全不变（无人为防抖延迟）。
-- 上报：普通状态变化去抖约 1 秒后 POST 快照到 `{haUrl}/api/states/sensor.paseo_island_<hostSlug>`（state 为活跃会话数，attributes 含 server_id、host_label、updated_at、alert_token 与各会话 id/title/state/since），另每 60 秒心跳重发。会话进入待确认/出错/已完成时立即取消待发去抖，通过单次快照 POST 在 `attributes.alert_token` 中原子携带告警令牌（不再单独发送 `/api/events/paseo_island_transition` 转换事件），HA 侧按令牌去重，一次 HTTP 请求即送达告警，根治两次请求跨越 1.5s 去抖窗口连推 2 次。单飞防乱序：同一时刻至多一个快照 POST 在途，在途期间的新变化或新告警只标记 dirty，待当前 POST 完成后立即补发最新快照，绝不后发先至覆盖，且旧成功不会清掉在途期间排入的新未确认令牌。告警快照失败后按 3s/8s/15s 快速退避重试（每次重试都重新构造最新快照并携带当前 alert_token），3 次仍失败则交由 60 秒心跳兜底；退避等待期间若该会话已被查看（idle）或恢复 running，alert_token 自动回退为最近已确认令牌（空串或前一已确认令牌），绝不迟到误震动；均不做无限重试。启动连接失败按 2s/5s/10s/30s 有界退避重连直至成功或停止，fullList RPC 异常仅记录不含敏感信息的日志、不产生未捕获拒绝也不阻断心跳与订阅重建。插件启动后的首个快照不补发历史转换（alert_token 为空）。hostSlug 由 serverId 规范化为小写 [a-z0-9_]。
+- 上报：普通状态变化去抖约 1 秒后 POST 快照到 `{haUrl}/api/states/sensor.paseo_island_<hostSlug>`（state 为活跃会话数，attributes 含 server_id、host_label、updated_at、alert_token 与各会话 id/title/state/since），另每 60 秒心跳重发。会话进入待确认/出错/已完成时立即取消待发去抖，通过单次快照 POST 在 `attributes.alert_token` 中原子携带告警令牌（不再单独发送 `/api/events/paseo_island_transition` 转换事件），HA 侧按令牌去重，一次 HTTP 请求即送达告警，根治两次请求跨越 1.5s 去抖窗口连推 2 次。单飞防乱序：同一时刻至多一个快照 POST 在途，在途期间的新变化或新告警只标记 dirty，待当前 POST 完成后立即补发最新快照，绝不后发先至覆盖，且旧成功不会清掉在途期间排入的新未确认令牌。告警快照失败后按 3s/8s/15s 快速退避重试（每次重试都重新构造最新快照并携带当前 alert_token），3 次仍失败则交由 60 秒心跳兜底；退避等待期间若该会话已被查看（idle）或恢复 running，alert_token 自动回退为最近已确认令牌（空串或前一已确认令牌），绝不迟到误震动；均不做无限重试。启动连接失败按 2s/5s/10s/30s 有界退避重连直至成功或停止，fullList RPC 异常仅记录不含敏感信息的日志、不产生未捕获拒绝也不阻断心跳与订阅重建。启动期首次 fullList 未成功且首个订阅快照未到达时，心跳与设置回调不发送快照（区分「尚无已知数」与「已知为空」，绝不发假 0，HA 保留上一运行期值）；首次 fullList 成功（含已知为空）或首个订阅快照到达后恢复正常上报。插件启动后的首个快照不补发历史转换（alert_token 为空）。hostSlug 由 serverId 规范化为小写 [a-z0-9_]。
 
 ## 设置
 
@@ -28,9 +28,14 @@
 - 只读官方代理目录与快照字段；不读取 daemon 私有会话文件，不通过 execCommand 调 CLI 取数（仅只读 `server-id` 用于实体命名，与 question-push 同一先例）。
 - 只上报主会话；本机与跨主机子会话绝不计数（代报实例同样按目标主机的会话字段判定）。快照 attributes 携带 `reporter`（写入方主机的 serverId），用于核验同一传感器只有一个写入方；HA 侧模板与自动化对属性均为宽松读取，新增属性不影响既有汇总。
 - HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。
-- 支持 Paseo `>=0.21.5`，server-only，无客户端 UI，不修改宿主程序文件。
+- projectless 上游边界：本机自有 lean 连接已 opt-in `projectless_workspaces`；代报（relayHosts）实例经官方 `hosts.client(serverId)` 路由，远端连接的能力声明由宿主控制（当前仅 archiveWarnings），远端主机的 projectless 会话对代报仍不可见——属上游边界，不自建第二客户端绕行。
+- 支持 Paseo `>=0.22.0`，server-only，无客户端 UI，不修改宿主程序文件。
 
 ## 版本说明
+
+### Unreleased
+
+- 派单 100-B（仅推 dev，不发版）：G1-09 本机自有 lean 连接 opt-in `projectless_workspaces`（`server/daemon.ts`，公开能力路径；真实 hello 帧捕获回归先红后绿），未来无项目工作区的主会话计入快照与告警、projectless 子会话仍排除；代报经 `hosts.client` 的远端能力上游边界在「能力与边界」如实注明。G1-10 `server/reporter.ts` 新增 `firstListSucceeded` 门控：启动期首次 fullList 失败且无订阅快照时，60s 心跳与设置回调跳过 POST（绝不发假 0，HA 保留上一运行期值），首次 fullList 成功（含已知为空）或首个订阅快照到达后恢复；start/stop 重置。既有场景 7 用例按新契约改写（断言不削弱），新增已知为空不门控锚用例。清单 `requirements.paseo` 升至 `>=0.22.0`；共享 `server/local-daemon-connection.ts` 经 sync-gates 同步 G1-14 严格限长（截断标记计入上限，≤maxLen）；门禁模板同步 check-log-sanitize 的 process.write 覆盖与 release 的 managed-install 强制。REQUIREMENTS REQ-02/REQ-05 验收与绑定同步。
 
 ### v0.1.15（2026-12-20）
 
