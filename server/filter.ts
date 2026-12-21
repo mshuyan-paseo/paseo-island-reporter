@@ -20,3 +20,20 @@ export function isMainSession(agent: AgentLike): boolean {
   if (agent.status === "closed") return false;
   return true;
 }
+
+/**
+ * Resolves the direct parent session ID on the SAME host for child-state rollup (dispatch 123-R42).
+ * Cross-host children (non-empty paseo.parent-server-id !== non-empty hostServerId) return null so
+ * they never pull up an unrelated local session sharing an ID.
+ */
+export function resolveLocalParentId(agent: AgentLike, hostServerId?: string): string | null {
+  const host = typeof hostServerId === "string" ? hostServerId.trim() : "";
+  const parentServerRaw = agent.labels?.[PARENT_SERVER_LABEL];
+  const parentServer = typeof parentServerRaw === "string" ? parentServerRaw.trim() : "";
+  if (host && parentServer && parentServer !== host) return null;
+  const direct = typeof agent.parentAgentId === "string" ? agent.parentAgentId.trim() : "";
+  if (direct) return direct;
+  const labelParentRaw = agent.labels?.[PARENT_AGENT_LABEL];
+  const labelParent = typeof labelParentRaw === "string" ? labelParentRaw.trim() : "";
+  return labelParent || null;
+}

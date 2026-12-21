@@ -1,7 +1,7 @@
 import type { AgentLike } from "./agent-fields.ts";
 import type { IslandSession, IslandState } from "../shared/types.ts";
-import { classifyState } from "./classify.ts";
-import { isMainSession } from "./filter.ts";
+import { classifyState, waitingCount } from "./classify.ts";
+import { isMainSession, resolveLocalParentId } from "./filter.ts";
 
 export interface Transition {
   agent_id: string;
@@ -26,24 +26,85 @@ function approxSince(agent: AgentLike, state: IslandState, nowIso: string): stri
   return nowIso;
 }
 
+function finishedSig(agent: AgentLike): string {
+  return agent.attentionTimestamp || agent.updatedAt || "__no_ts__";
+}
+
 /**
  * Maintains one class per main session, the time it entered that class (`since`), and detects
  * transitions INTO an alert state (waiting/error/completed). The first reconcile after start
  * never replays historical transitions (dispatch A.5).
+ *
+ * Dispatch 123-R42: rolls up active/waiting local descendants (with cycle protection and
+ * cross-host parent-server-id isolation) to their main ancestor and suppresses stale pre-dispatch
+ * `idle + finished` signatures during the gap between a child finishing and the main waking up.
  */
 export class SessionTracker {
   private readonly sessions = new Map<string, IslandSession>();
+  private readonly suppressedFinishedAt = new Map<string, string>();
   private booted = false;
 
-  reconcile(agents: readonly AgentLike[], nowMs: number): ReconcileResult {
+  reconcile(agents: readonly AgentLike[], nowMs: number, hostServerId?: string): ReconcileResult {
     const nowIso = new Date(nowMs).toISOString();
     const transitions: Transition[] = [];
     const next = new Map<string, IslandSession>();
     let changed = false;
 
+    const byId = new Map<string, AgentLike>();
+    for (const agent of agents) byId.set(agent.id, agent);
+
+    for (const id of [...this.suppressedFinishedAt.keys()]) {
+      if (!byId.has(id)) this.suppressedFinishedAt.delete(id);
+    }
+
+    const ancestorsWithActiveChild = new Set<string>();
+    const ancestorsWithWaitingChild = new Set<string>();
+    for (const child of agents) {
+      if (child.archivedAt || child.status === "closed" || child.background === true) continue;
+      const directParentId = resolveLocalParentId(child, hostServerId);
+      if (!directParentId) continue;
+      const childPending = Array.isArray(child.pendingPermissions) && child.pendingPermissions.length > 0;
+      const childWaiting = childPending || (child.requiresAttention === true && child.attentionReason === "permission");
+      const childActive = childWaiting
+        || child.status === "running"
+        || child.status === "initializing"
+        || (child.status === "idle" && waitingCount(child) > 0);
+      if (!childActive) continue;
+
+      const visited = new Set<string>([child.id]);
+      let parentId: string | null = directParentId;
+      while (parentId && !visited.has(parentId)) {
+        visited.add(parentId);
+        ancestorsWithActiveChild.add(parentId);
+        if (childWaiting) ancestorsWithWaitingChild.add(parentId);
+        const parent = byId.get(parentId);
+        if (!parent) break;
+        parentId = resolveLocalParentId(parent, hostServerId);
+      }
+    }
+
     for (const agent of agents) {
-      if (!isMainSession(agent)) continue;
-      const state = classifyState(agent);
+      if (!isMainSession(agent)) {
+        this.suppressedFinishedAt.delete(agent.id);
+        continue;
+      }
+      const hasActiveChild = ancestorsWithActiveChild.has(agent.id);
+      const hasWaitingChild = ancestorsWithWaitingChild.has(agent.id);
+      const isIdleFinished = agent.status === "idle" && agent.requiresAttention === true && agent.attentionReason === "finished";
+      let suppressStaleFinished = false;
+      if (isIdleFinished) {
+        const sig = finishedSig(agent);
+        if (hasActiveChild) {
+          this.suppressedFinishedAt.set(agent.id, sig);
+        } else if (this.suppressedFinishedAt.get(agent.id) === sig) {
+          suppressStaleFinished = true;
+        } else {
+          this.suppressedFinishedAt.delete(agent.id);
+        }
+      } else {
+        this.suppressedFinishedAt.delete(agent.id);
+      }
+      const state = classifyState(agent, { hasActiveChild, hasWaitingChild, suppressStaleFinished });
       if (state === null) continue;
       const title = agent.title ?? "";
       const prev = this.sessions.get(agent.id);

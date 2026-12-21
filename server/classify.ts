@@ -12,7 +12,7 @@ import type { IslandState } from "../shared/types.ts";
  */
 
 /** Same value chain as Paseo's getAgentWaitingOn: waitingOn ?? runningCount ?? count ?? 0. */
-function waitingCount(agent: AgentLike): number {
+export function waitingCount(agent: AgentLike): number {
   if (typeof agent.waitingOn === "number") return agent.waitingOn;
   const bg = agent.backgroundWork;
   if (!bg) return 0;
@@ -47,18 +47,27 @@ export function readActiveUnstalledGoal(agent: AgentLike): ActiveUnstalledGoal |
   return { loopState: null };
 }
 
-export function classifyState(agent: AgentLike): IslandState | null {
+export interface ClassifyContext {
+  hasActiveChild?: boolean;
+  hasWaitingChild?: boolean;
+  suppressStaleFinished?: boolean;
+}
+
+export function classifyState(agent: AgentLike, context?: ClassifyContext): IslandState | null {
   const attention = agent.requiresAttention === true;
   const reason = agent.attentionReason;
   const pending = Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0;
 
-  // 待确认: pendingPermissions non-empty, or requiresAttention with a permission/question reason.
+  // 1. 待确认 (main own): pendingPermissions non-empty, or requiresAttention with permission reason.
   if (pending || (attention && reason === "permission")) return "waiting";
-  // 出错: status=error, or requiresAttention with reason=error.
+  // 2. 出错 (main own): status=error, or requiresAttention with reason=error.
   if (agent.status === "error" || (attention && reason === "error")) return "error";
-  // 运行中: running/initializing, or idle but waiting on background work / subagents.
+  // 3. 子会话待确认 (dispatch 123-R42): local descendant awaiting approval escalates main to waiting.
+  if (context?.hasWaitingChild === true) return "waiting";
+  // 4. 运行中: running/initializing, idle waiting on background/subagents, or active local descendant.
   if (agent.status === "running" || agent.status === "initializing") return "running";
   if (agent.status === "idle" && waitingCount(agent) > 0) return "running";
+  if (context?.hasActiveChild === true) return "running";
   if (agent.status === "idle") {
     // 73-B 目标模式: any intermediate round end / waiting-for-continuation of a live unstalled
     // goal stays "running" (never a completed alert); a silent draft (no loop, no attention)
@@ -68,9 +77,13 @@ export function classifyState(agent: AgentLike): IslandState | null {
       if (activeGoal.loopState !== null || (attention && reason === "finished")) return "running";
       return null;
     }
-    // 已完成: idle + nothing waited on + requiresAttention + reason=finished (cleared once viewed).
+    // 5. 已完成: idle + nothing waited on + requiresAttention + reason=finished (cleared once viewed).
     // Covers normal sessions, truly finished/exited goals and stalled goals needing intervention.
-    if (attention && reason === "finished") return "completed";
+    // Suppresses stale pre-dispatch finished signatures right after a child finishes (123-R42).
+    if (attention && reason === "finished") {
+      if (context?.suppressStaleFinished === true) return null;
+      return "completed";
+    }
   }
   return null;
 }

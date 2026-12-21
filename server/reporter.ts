@@ -256,7 +256,7 @@ export function createReporter(deps: ReporterDeps) {
 
   function recompute(): void {
     if (stopped) return;
-    const result = tracker.reconcile([...agents.values()], now());
+    const result = tracker.reconcile([...agents.values()], now(), serverId || undefined);
     currentSessions = result.sessions;
     if (result.transitions.length > 0) {
       for (const t of result.transitions) pendingAlertSources.set(t.agent_id, t.to);

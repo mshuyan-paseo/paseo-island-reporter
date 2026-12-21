@@ -126,6 +126,30 @@
 - 自动化验证：
   - `tests/g2-behavior.test.mjs` :: `G2-9 late server-id is re-read and reporting starts`
 
+### REQ-10：主会话活跃子会话状态聚合与陈旧完成态抑制
+- 状态：`active`
+- 来源：用户原始指令（派单 123-R42，2026-12-21；家-pc 主会话 `ca26e54e` 与 `dsh-orchestrator` 子会话 `d4e3c8e3` 实测复现）。
+- 原始需求：当主会话存在运行中或待确认的同机子会话（含多层后代，即使未建立原生订阅、主会话自身 `waitingOn=0`）时，灵动岛应持续将该主会话显示为运行中或待确认，不得误报已完成，用户查看清除主会话未读注意力后也不得归零漏计；同时在子会话刚结束到唤醒主会话的短暂间隙抑制旧派单完成态、防止假完成误震，真实完成仍保持 0ms 立即通知。
+- 验收场景与真实宿主契约：
+  1. `resolveLocalParentId` 优先取 `parentAgentId` 并回退 `labels["paseo.parent-agent-id"]`（均 trim），当 `hostServerId` 与 `labels["paseo.parent-server-id"]` 均非空且不等时返回 `null`，隔离跨主机子会话。
+  2. 主会话 `idle + waitingOn=0 + requiresAttention(finished)` 且存在同机运行中子会话时归类 `running`、0 完成告警；查看主会话清除 `requiresAttention` 后只要子会话仍在运行/初始化/等待中，仍保持 `running` 并计入快照。
+  3. 子会话进入待审批（`pendingPermissions` 非空或 `attentionReason="permission"`）时，主会话立即归类 `waiting` 并上报待确认告警，审批恢复后回到 `running`；主会话自身 `waiting`/`error` 优先级始终高于子会话聚合状态。
+  4. 多层后代链向上聚合至根主会话且带 `visited` 环保护（互环/自环/断链不死循环）；排除 `closed`（含家-pc 旧子会话 `58c09d82`）、`archivedAt`、`background: true`、`status: "error"`、普通 `idle` 与跨主机子会话，绝不误拉起主会话或抑制真实完成。
+  5. `suppressedFinishedAt` 记录子会话活跃期间的主会话 `idle + finished` 签名（含插件重启首轮 `booted=false`），在子会话刚结束到主会话唤醒的间隙抑制旧签名假完成误震；主会话唤醒后产生新 `attentionTimestamp`（或跳过 `running` 帧直接出现新签名）以及主会话消失重现均 0ms 立即释放真实完成告警。
+  6. `server/reporter.ts` 调用 `tracker.reconcile(..., serverId || undefined)`，端到端验证跨主机隔离、查看后保持计数、子会话待审批原子告警及间隙零假完成。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/r42-child-rollup.test.mjs` :: `R42-00: resolveLocalParentId resolves local parent and isolates cross-host parent-server-id`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-01: main idle+waitingOn=0+finished with local running dsh-orchestrator worker classifies running and emits 0 completion alerts`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-02: viewing main clears requiresAttention while local child still runs keeps main running and counted`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-03: stale finished suppressed when child ends before wake, real completion alerts immediately (0ms)`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-04: child pending permission escalates main to waiting alert and recovers to running after approval`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-05: multi-level descendant chain aggregates to root main and cyclic parent labels never loop infinitely`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-06: closed, archived, background, error, plain idle, and cross-host children never pull up main`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-07: main own waiting and error outrank active or waiting child`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-08: plugin restart first reconcile (booted=false) with stale finished main and running child classifies running and suppresses gap fake-complete`
+  - `tests/r42-child-rollup.test.mjs` :: `R42-09: reporter end-to-end passes serverId, isolates cross-host child, keeps local-child main running across view and emits 0 fake completion`
+
 ## 非目标与显式取舍
 
 - 不单独发 `/api/events/paseo_island_transition`：告警令牌随快照单请求原子送达，避免跨 HA 去抖窗口连推两次。
@@ -135,6 +159,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`：派单 123-R42（主会话活跃子会话状态聚合与陈旧完成态抑制，仅推 dev 不发版）：新增 REQ-10 与 `tests/r42-child-rollup.test.mjs`（10 条用例先红后绿）；`server/filter.ts` 新增 `resolveLocalParentId`（跨主机 `paseo.parent-server-id` 隔离），`server/classify.ts` 导出 `waitingCount` 并为 `classifyState` 增可选上下文参数维持严格 5 级优先级，`server/transitions.ts` 新增多层后代聚合（带环保护、排除 `closed`/`archived`/`background`/`error`/普通 `idle`）与 `suppressedFinishedAt` 陈旧完成态抑制，`server/reporter.ts` 传入 `serverId || undefined`。红基线留证 `artifacts/self-check-0222/fix-123-r42/red-baseline.log`。
 - `2026-12-21`：派单 120-A（0.22.2 全量自检根治，仅推 dev 不发版）：先红后绿修复 `G1-RPT-01`（删除 `snapshot` 回调提前置位 `firstListSucceeded = true`）、`G1-RPT-02`（`fullList()` 成功分支对称重置 `listFailStreak` 并打恢复日志）、`G1-RPT-04`（重连重读 `paseo.pid` 与 `socket.terminate()` 句柄释放）；`G1-RPT-03` SDK（client/plugin）升至 `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；同步清理 `G1-MASTER-04` 旧 `readLocalCredentialText`/`legacyLocalCredential`/`sockPath` 引用。红基线留证 `artifacts/self-check-0222/fix-120-a/red-baseline.log`。
 - `2026-12-20`：派单 100-B（G1-09/G1-10，仅推 dev 不发版）。G1-09：server/daemon.ts 自有 lean 连接 opt-in projectless_workspaces（公开能力路径，真实 hello 捕获先红后绿），REQ-02 新增验收场景 2 与 3 条绑定；代报经 hosts.client 的上游边界在 OVERVIEW 如实注明。G1-10：server/reporter.ts 新增 firstListSucceeded 门控，启动期首拉失败时心跳/设置回调不发假 0 快照，REQ-05 新增验收场景 2 与 3 条绑定（含已知为空不门控的锚用例）；既有场景 7 用例按新契约改写（断言不削弱）。清单 requirements.paseo 升至 >=0.22.0；共享 local-daemon-connection.ts 经 sync-gates --apply 同步 G1-14 严格限长（标记计入上限）；门禁模板同步 check-log-sanitize process.write 覆盖与 release managed-install 强制。依据 artifacts/optimize-check-97/audit-98-g1.md §4 与 paseo-island/dispatch-100b-cho-reporter.md。
 - `2026-12-20`：派单 76-B：对齐 Paseo SDK `0.22.1` 并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`（上游 #14061 已内联 `CompiledSchema` 类型）；REQ-03 宿主契约版本叙述同步 `0.22.1`（metadata 契约行为不变，公司-pc 真实 0.22.1 宿主门禁全绿）。
