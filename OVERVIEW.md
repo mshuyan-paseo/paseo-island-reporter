@@ -9,7 +9,7 @@
 - 主会话判定：快照父字段 `parentAgentId` 为空，且 labels 中既无 `paseo.parent-agent-id` 也无 `paseo.parent-server-id`（任一信号存在即为子会话，含父会话在别的主机的跨主机子会话），且非 background、未归档、非 closed。
 - 状态判定（一个会话只归一类，优先级 待确认 > 出错 > 运行中 > 已完成）：待确认＝有待处理权限，或 requiresAttention 且 attentionReason 为 permission；出错＝status 为 error，或 requiresAttention 且 attentionReason 为 error；运行中＝running/initializing，或 idle 但 waitingOn 大于 0（waitingOn 缺省时回退 backgroundWork 的 runningCount/count）；已完成＝idle 且无等待任务、requiresAttention 且 attentionReason 为 finished（用户在 Paseo 查看后由宿主清除）。其余（空闲已读、closed）不计为活跃。
 - 目标模式判定（派单 73-B）：读取 agent.metadata["session-workbench-goal"]（防御性纯函数，畸形/缺失一律降级为普通会话、绝不抛错）。目标活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑/等待子任务/跨 Provider 接力（loop.state 为 running/waiting/resuming）一律归运行中，零延迟拦截完成通知；用户仅静默存草稿（无 loop、无 attention）不计为活跃、不占灵动岛；目标真正完成（active=false/已归档）或彻底 stalled 停摆按已完成 0 延迟提醒（stalled 需人工介入）。待确认/出错始终优先于目标模式抑制、0ms 告警；非目标会话状态判定与告警时延完全不变（无人为防抖延迟）。
-- 上报：普通状态变化去抖约 1 秒后 POST 快照到 `{haUrl}/api/states/sensor.paseo_island_<hostSlug>`（state 为活跃会话数，attributes 含 server_id、host_label、updated_at、alert_token 与各会话 id/title/state/since），另每 60 秒心跳重发。会话进入待确认/出错/已完成时立即取消待发去抖，通过单次快照 POST 在 `attributes.alert_token` 中原子携带告警令牌（不再单独发送 `/api/events/paseo_island_transition` 转换事件），HA 侧按令牌去重，一次 HTTP 请求即送达告警，根治两次请求跨越 1.5s 去抖窗口连推 2 次。单飞防乱序：同一时刻至多一个快照 POST 在途，在途期间的新变化或新告警只标记 dirty，待当前 POST 完成后立即补发最新快照，绝不后发先至覆盖，且旧成功不会清掉在途期间排入的新未确认令牌。告警快照失败后按 3s/8s/15s 快速退避重试（每次重试都重新构造最新快照并携带当前 alert_token），3 次仍失败则交由 60 秒心跳兜底；退避等待期间若该会话已被查看（idle）或恢复 running，alert_token 自动回退为最近已确认令牌（空串或前一已确认令牌），绝不迟到误震动；均不做无限重试。启动连接失败按 2s/5s/10s/30s 有界退避重连直至成功或停止，fullList RPC 异常仅记录不含敏感信息的日志、不产生未捕获拒绝也不阻断心跳与订阅重建。启动期首次 fullList 未成功且首个订阅快照未到达时，心跳与设置回调不发送快照（区分「尚无已知数」与「已知为空」，绝不发假 0，HA 保留上一运行期值）；首次 fullList 成功（含已知为空）或首个订阅快照到达后恢复正常上报。插件启动后的首个快照不补发历史转换（alert_token 为空）。hostSlug 由 serverId 规范化为小写 [a-z0-9_]。
+- 上报：普通状态变化去抖约 1 秒后 POST 快照到 `{haUrl}/api/states/sensor.paseo_island_<hostSlug>`（state 为活跃会话数，attributes 含 server_id、host_label、updated_at、alert_token 与各会话 id/title/state/since），另每 60 秒心跳重发。会话进入待确认/出错/已完成时立即取消待发去抖，通过单次快照 POST 在 `attributes.alert_token` 中原子携带告警令牌（不再单独发送 `/api/events/paseo_island_transition` 转换事件），HA 侧按令牌去重，一次 HTTP 请求即送达告警，根治两次请求跨越 1.5s 去抖窗口连推 2 次。单飞防乱序：同一时刻至多一个快照 POST 在途，在途期间的新变化或新告警只标记 dirty，待当前 POST 完成后立即补发最新快照，绝不后发先至覆盖，且旧成功不会清掉在途期间排入的新未确认令牌。告警快照失败后按 3s/8s/15s 快速退避重试（每次重试都重新构造最新快照并携带当前 alert_token），3 次仍失败则交由 60 秒心跳兜底；退避等待期间若该会话已被查看（idle）或恢复 running，alert_token 自动回退为最近已确认令牌（空串或前一已确认令牌），绝不迟到误震动；均不做无限重试。启动连接失败按 2s/5s/10s/30s 有界退避重连直至成功或停止，fullList RPC 异常仅记录不含敏感信息的日志、不产生未捕获拒绝也不阻断心跳与订阅重建。启动期首次 fullList 未完成时，心跳与设置回调不发送快照（区分「尚无已知数」与「已知为空」，绝不发假 0，HA 保留上一运行期值）；仅在 fullList() 完成全量分页并写入 `agents` 后才恢复正常上报（`snapshot` 回调不提前放行）。插件启动后的首个快照不补发历史转换（alert_token 为空）。hostSlug 由 serverId 规范化为小写 [a-z0-9_]。
 
 ## 设置
 
@@ -32,6 +32,10 @@
 - 支持 Paseo `>=0.22.0`，server-only，无客户端 UI，不修改宿主程序文件。
 
 ## 版本说明
+
+### Unreleased
+
+- 派单 120-A（0.22.2 自检根治，仅推 dev 不发版）：`G1-RPT-01` 删除 `snapshot` 回调提前置位 `firstListSucceeded = true`，仅在真实 `fullList()` 完成并写入 `agents` 后才放行上报，彻底根治启动期假 `0`；`G1-RPT-02` `fullList()` 成功分支对称补齐 `listFailStreak` 归零与恢复日志；`G1-RPT-03` SDK（client/plugin）精确升至 `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；`G1-RPT-04` `server/daemon.ts` 接入重读 `paseo.pid` 的 `createLocalDaemonTransportFactory`（支持 Windows 管道轮换与一次性预打开本地回退）并绑定 `socket.once("close", () => socket.terminate())` 释放句柄；`G1-MASTER-04` 同步清理已退役 `readLocalCredentialText`/`legacyLocalCredential`/`sockPath` 引用。
 
 ### v0.1.16（2026-12-20）
 

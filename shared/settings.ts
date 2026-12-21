@@ -4,7 +4,7 @@ import { z } from "zod";
 export const reporterSettings = defineSettings({
   id: "reporter",
   scope: "host",
-  // Version stays 1 when adding relayHosts: the 0.21.6 host settings store
+  // Version stays 1 when adding relayHosts: the Paseo 0.22.2 host settings store
   // (PluginSettingsStore.read) parses stored values with the CURRENT schema when
   // the stored version equals the definition version, so Zod defaults fill the
   // new field without a migration. Bumping the version would REQUIRE a migrate

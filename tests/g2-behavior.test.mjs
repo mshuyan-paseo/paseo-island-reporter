@@ -101,3 +101,66 @@ test('G2-9 late server-id is re-read and reporting starts', async () => {
   assert.ok(calls.length >= 1, 'late server-id must be picked up and reporting start');
   reporter.stop();
 });
+
+test('G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next failure logs immediately as x1', async () => {
+  const timers = fakeTimers(); let nowMs = 1_000_000;
+  const logs = [];
+  let failList = true;
+  const daemon = { api: { agents: { list: async (opts) => {
+    if (opts && opts.subscribe) {
+      return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe: () => () => {}, release: async () => {} } };
+    }
+    if (failList) throw new Error('transient list boom');
+    return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+  } } }, close: async () => {} };
+  const reporter = createReporter({
+    settings: settings(),
+    log: (m) => logs.push(m),
+    connect: async () => daemon,
+    fetchImpl: async () => ({ ok: true, status: 200 }),
+    timers,
+    now: () => nowMs,
+    readServerId: async () => 'srv_X',
+  });
+  await reporter.start(); await tick();
+  // Wait for first fullList failure (x1).
+  assert.equal(logs.filter((m) => m.includes('Full list failed (x1)')).length, 1);
+
+  // Trigger a subscription error so fallback tick calls fullList again and succeeds.
+  // Use a fresh daemon where fullList succeeds via snapshot-free recovery.
+  // Better: drive fallback tick by failing initial subscribe too.
+  reporter.stop();
+
+  const logs2 = [];
+  let obs = null;
+  let fail2 = true;
+  const daemon2 = { api: { agents: { list: async (opts) => {
+    if (opts && opts.subscribe) {
+      return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { obs = o; return () => {}; }, release: async () => {} } };
+    }
+    if (fail2) throw new Error('transient list boom');
+    return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+  } } }, close: async () => {} };
+  const reporter2 = createReporter({
+    settings: settings(),
+    log: (m) => logs2.push(m),
+    connect: async () => daemon2,
+    fetchImpl: async () => ({ ok: true, status: 200 }),
+    timers,
+    now: () => nowMs,
+    readServerId: async () => 'srv_X',
+  });
+  await reporter2.start(); await tick();
+  assert.equal(logs2.filter((m) => m.includes('Full list failed (x1)')).length, 1);
+  // Drop subscription so fallback tick drives fullList.
+  obs.error(new Error('drop')); await tick();
+  fail2 = false;
+  nowMs += FALLBACK_TICK_MS; timers.fireInterval(FALLBACK_TICK_MS); await tick(); await tick();
+  assert.ok(logs2.some((m) => m.includes('Full list recovered after 1 failure(s)')), `expected recovery log, got: ${JSON.stringify(logs2)}`);
+  // Drop again if re-subscribed, then fail fullList again: MUST log x1 immediately (streak reset).
+  if (obs) { obs.error(new Error('drop2')); await tick(); }
+  fail2 = true;
+  nowMs += FALLBACK_TICK_MS; timers.fireInterval(FALLBACK_TICK_MS); await tick(); await tick();
+  assert.equal(logs2.filter((m) => m.includes('Full list failed (x1)')).length, 2, `expected second x1 log after recovery, got: ${JSON.stringify(logs2)}`);
+  reporter2.stop();
+});

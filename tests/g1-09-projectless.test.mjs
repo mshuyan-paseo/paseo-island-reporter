@@ -9,7 +9,7 @@ import { connectLocalDaemon } from '../server/daemon.ts';
 // G1-09 (dispatch 100-B): the reporter's OWN lean connection must opt into projectless_workspaces
 // so future projectless main sessions enter the snapshot/count/alert surface.
 //
-// Host contract (audit 98-G1 §1.1, verified against the pinned 0.22.1 SDK sources):
+// Host contract (audit 117-G1, verified against the pinned 0.22.2 SDK sources):
 //  - DEFAULT_CLIENT_CAPABILITIES does NOT include projectless_workspaces (opt-in per consumer,
 //    @getpaseo/client/dist/connection/index.js COMPAT comment);
 //  - the lean client hello merges {...DEFAULT_CLIENT_CAPABILITIES, ...config.capabilities}

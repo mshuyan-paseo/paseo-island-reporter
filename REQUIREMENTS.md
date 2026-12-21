@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-20`
+- 最后更新：`2026-12-21`
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -36,7 +36,7 @@
 - 原始需求：会话进入待确认/出错/已完成时灵动岛只震一次；失败重试期间若会话已被查看/恢复，不得迟到误震；后发快照不得覆盖先发。
 - 验收场景与真实宿主契约：
   1. 告警立即取消去抖、单快照携带 alert_token；在途新告警只标 dirty 待补发；回退到已确认令牌。
-  2. 目标模式中间态零延迟静默（派单 73-B）：`metadata["session-workbench-goal"]` 活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑（loop running/waiting/resuming）一律分类 running，0 完成通知、0 额外 POST；静默草稿目标（无 loop、无 attention）返回 null 不占灵动岛；畸形/缺失 metadata 不抛错、按普通会话降级。宿主契约：Paseo 0.22.1 `agent_update` 与 `fullList` 的 agent 均携带完整 metadata。
+  2. 目标模式中间态零延迟静默（派单 73-B）：`metadata["session-workbench-goal"]` 活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑（loop running/waiting/resuming）一律分类 running，0 完成通知、0 额外 POST；静默草稿目标（无 loop、无 attention）返回 null 不占灵动岛；畸形/缺失 metadata 不抛错、按普通会话降级。宿主契约：Paseo 0.22.2 `agent_update` 与 `fullList` 的 agent 均携带完整 metadata。
   3. 零人为延迟（派单 73-B 批注 2 取消 3s 确认窗）：目标真正完成（active=false/已归档）、彻底 stalled 停摆、待审批、出错均 0 延迟通知；非目标会话 running→completed 保持既有 0 延迟立即告警；`server/transitions.ts`、`server/reporter.ts` 与既有单测相对 b202d99 零改动。
 - 验证级别：`auto`
 - 自动化验证：
@@ -68,13 +68,18 @@
 - 原始需求：订阅/路由断开时灵动岛不显示假 0，保留最近已知会话数，恢复后自动重建订阅。
 - 验收场景与真实宿主契约：
   1. 运行期路由丢失心跳重发最近已知数；回退 tick 重建订阅带退避。
-  2. 启动期不假 0（派单 100-B G1-10）：连接成功但首次 fullList 失败且无订阅快照时，`firstListSucceeded=false`，60s 心跳与设置回调一律跳过 POST（HA 保留上一运行期值，优于假 0）；首次 fullList 成功（含已知为空）或首个订阅快照到达后恢复正常上报；start/stop 重置标志。
+  2. 启动期不假 0（派单 100-B G1-10 / 120-A G1-RPT-01）：连接成功但首次 `fullList()` 未成功完成并写入 `agents` 时，`firstListSucceeded=false`，60s 心跳与设置回调一律跳过 POST（HA 保留上一运行期值，优于假 0）；`snapshot` 回调不提前置位，仅真实 `fullList()` 成功后（含已知为空）才恢复正常上报；start/stop 重置标志。
+  3. 重连重读 `paseo.pid` 与句柄释放（120-A G1-RPT-04）：`createLocalDaemonTransportFactory` 在每次连接/自动重连时重读 `paseo.pid`（支持 Windows 随机命名管道轮换）并在 `close` 时 `terminate()` 释放管道句柄。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/reporter.test.mjs` :: `mid-run route loss keeps the last known session count (never a false 0) until recovery`
   - `tests/reporter.test.mjs` :: `fullList RPC error is caught, logged, and never posts a false 0 before the first list succeeds`
   - `tests/reporter.test.mjs` :: `G1-10: startup fullList failure gates heartbeat AND settings-callback snapshots; recovery reports normally`
   - `tests/reporter.test.mjs` :: `G1-10: a successful first list with zero sessions still heartbeats a true 0 (no over-gating)`
+  - `tests/reporter.test.mjs` :: `G1-RPT-01: startup fullList fails -> snapshot arrives -> second fullList fails -> heartbeat and settings callback emit 0 POST`
+  - `tests/reporter.test.mjs` :: `G1-RPT-01: startup fullList fails -> snapshot arrives -> second fullList pending -> heartbeat/settings emit 0 POST until fullList settles`
+  - `tests/daemon-transport.test.mjs` :: `G1-RPT-04: auto-reconnect re-reads paseo.pid and connects to the NEW rotated owner pipe`
+  - `tests/daemon-transport.test.mjs` :: `G1-RPT-04: IPC dial attaches close->terminate handler to release pipe handles`
 
 ### REQ-06：relayHosts 代报与单一写入方
 - 状态：`active`
@@ -109,6 +114,7 @@
   - `tests/g2-behavior.test.mjs` :: `G2-8 HA POST failure logs throttled and recovery logged`
   - `tests/g2-behavior.test.mjs` :: `G2-7 no-subscription branch logs and backs off`
   - `tests/fix65b.test.mjs` :: `R2-G2-04 relay reconcile/start failure logs are redacted and capped (C2)`
+  - `tests/g2-behavior.test.mjs` :: `G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next failure logs immediately as x1`
 
 ### REQ-09：server-id 迟现自动重读
 - 状态：`active`
@@ -129,6 +135,7 @@
 
 ## 需求变更记录
 
+- `2026-12-21`：派单 120-A（0.22.2 全量自检根治，仅推 dev 不发版）：先红后绿修复 `G1-RPT-01`（删除 `snapshot` 回调提前置位 `firstListSucceeded = true`）、`G1-RPT-02`（`fullList()` 成功分支对称重置 `listFailStreak` 并打恢复日志）、`G1-RPT-04`（重连重读 `paseo.pid` 与 `socket.terminate()` 句柄释放）；`G1-RPT-03` SDK（client/plugin）升至 `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；同步清理 `G1-MASTER-04` 旧 `readLocalCredentialText`/`legacyLocalCredential`/`sockPath` 引用。红基线留证 `artifacts/self-check-0222/fix-120-a/red-baseline.log`。
 - `2026-12-20`：派单 100-B（G1-09/G1-10，仅推 dev 不发版）。G1-09：server/daemon.ts 自有 lean 连接 opt-in projectless_workspaces（公开能力路径，真实 hello 捕获先红后绿），REQ-02 新增验收场景 2 与 3 条绑定；代报经 hosts.client 的上游边界在 OVERVIEW 如实注明。G1-10：server/reporter.ts 新增 firstListSucceeded 门控，启动期首拉失败时心跳/设置回调不发假 0 快照，REQ-05 新增验收场景 2 与 3 条绑定（含已知为空不门控的锚用例）；既有场景 7 用例按新契约改写（断言不削弱）。清单 requirements.paseo 升至 >=0.22.0；共享 local-daemon-connection.ts 经 sync-gates --apply 同步 G1-14 严格限长（标记计入上限）；门禁模板同步 check-log-sanitize process.write 覆盖与 release managed-install 强制。依据 artifacts/optimize-check-97/audit-98-g1.md §4 与 paseo-island/dispatch-100b-cho-reporter.md。
 - `2026-12-20`：派单 76-B：对齐 Paseo SDK `0.22.1` 并移除 `0.22.0` 时期临时兼容依赖 `zod-aot`（上游 #14061 已内联 `CompiledSchema` 类型）；REQ-03 宿主契约版本叙述同步 `0.22.1`（metadata 契约行为不变，公司-pc 真实 0.22.1 宿主门禁全绿）。
 - `2026-12-20`：派单 73-B 批注 2：取消 3s running→completed 确认防抖窗（不人为制造完成延迟），仅保留层 1 语义拦截；追加干净提交还原 `server/transitions.ts`/`server/reporter.ts`/既有单测至 b202d99 原样（严禁 force push），`tests/fix73b.test.mjs` 重写为仅层 1 零延迟回归（16 用例），REQ-03 验收与绑定同步更新。

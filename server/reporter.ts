@@ -126,11 +126,11 @@ export function createReporter(deps: ReporterDeps) {
   // overtake an earlier one (no out-of-order overwrite).
   let snapshotInFlight = false;
   let snapshotDirty = false;
-  // G1-10 (dispatch 100-B): distinguishes "no known session count yet" (startup first fullList
-  // failed and no subscription snapshot has arrived) from "known empty". While false, postSnapshot
-  // skips so the 60s heartbeat / settings callback cannot emit a false 0 over HA's last known
-  // value. Set by the first successful fullList OR the first subscription snapshot arrival;
-  // reset on start()/stop().
+  // G1-10 (dispatch 100-B) / G1-RPT-01: distinguishes "no known session count yet" (startup
+  // first fullList failed and no completed fullList has written `agents`) from "known empty".
+  // While false, postSnapshot skips so the 60s heartbeat / settings callback cannot emit a false
+  // 0 over HA's last known value. Set ONLY after fullList() populates `agents` (right before
+  // recompute()); reset on start()/stop().
   let firstListSucceeded = false;
 
   const base = () => config.haUrl.replace(/\/+$/, "");
@@ -298,6 +298,10 @@ export function createReporter(deps: ReporterDeps) {
       if (stopped) return;
       agents.clear();
       for (const [id, agent] of collected) agents.set(id, agent);
+      if (listFailStreak > 0) {
+        log(`Full list recovered after ${listFailStreak} failure(s)`);
+        listFailStreak = 0;
+      }
       firstListSucceeded = true; // G1-10: a completed full list is a known count (even when empty)
       recompute();
     } catch (err) {
@@ -348,7 +352,9 @@ export function createReporter(deps: ReporterDeps) {
         snapshot: () => {
           subHealthy = true;
           resubDelay = 5000;
-          firstListSucceeded = true; // G1-10: the directory snapshot proves a live list surface
+          // G1-RPT-01: do NOT flip firstListSucceeded here — this callback discards the payload
+          // and only triggers an async fullList(); only fullList() may open the gate after real
+          // entries land in `agents`.
           void fullList();
         },
         update: (message) => applyUpdate(message as { type?: string; payload?: unknown }),

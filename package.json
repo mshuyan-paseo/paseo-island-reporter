@@ -17,11 +17,11 @@
     "build:check": "node scripts/check-host-compile.mjs"
   },
   "dependencies": {
-    "@getpaseo/client": "0.22.1",
+    "@getpaseo/client": "0.22.2",
     "ws": "8.23.2"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.22.1",
+    "@getpaseo/plugin": "0.22.2",
     "@types/node": "^24.10.0",
     "@types/ws": "^8.18.0",
     "typescript": "^5.9.3",

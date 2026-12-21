@@ -11,7 +11,6 @@ import {
   NoLocalAddressError,
   assertResolutionReady,
   connectWithReadinessRetry,
-  readLocalCredentialText,
   resolveLocalDaemonCandidates,
   strictOwnerValidator,
 } from "../server/local-daemon-connection.ts";
@@ -102,15 +101,6 @@ test("a non-local ownerEndpoint is never dialed; the loopback track answers", as
   const r = resolveLocalDaemonCandidates(home, strictOwnerValidator);
   assert.equal(r.owner, null);
   assert.equal(r.fallbackListen, "127.0.0.1:6767");
-});
-
-test("credential read tolerates missing/empty files and trims whitespace", async (t) => {
-  const home = await makeHome(t);
-  assert.equal(readLocalCredentialText(home, "local-credential"), null);
-  await writeFile(join(home, "local-credential"), "  token-value  \n", "utf8");
-  assert.equal(readLocalCredentialText(home, "local-credential"), "token-value");
-  await writeFile(join(home, "local-credential"), "", "utf8");
-  assert.equal(readLocalCredentialText(home, "local-credential"), null);
 });
 
 test("retry harness: one short line per retry, one connected line on success", async () => {

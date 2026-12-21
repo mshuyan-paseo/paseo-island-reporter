@@ -63,6 +63,7 @@ function harness(initialAgents, options = {}) {
             };
           }
           listCalls += 1;
+          if (options.onListCall) return options.onListCall(listCalls);
           if (options.listFailTimes && listCalls <= options.listFailTimes) throw new Error('rpc boom');
           if (options.listFailAfter && listCalls > options.listFailAfter) throw new Error('rpc boom');
           return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
@@ -680,8 +681,58 @@ test('G1-10: a successful first list with zero sessions still heartbeats a true 
   h.reporter.stop();
 });
 
+test('G1-RPT-01: startup fullList fails -> snapshot arrives -> second fullList fails -> heartbeat and settings callback emit 0 POST', async () => {
+  const h = harness([running('a')], { listFailTimes: 2 });
+  await h.reporter.start();
+  await tick();
+  // Directory snapshot arrives while NO fullList has ever populated agents.
+  h.snapshot();
+  await tick();
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states().length, 0, 'heartbeat must not emit a false 0 after snapshot when second fullList failed');
+  h.settings.set({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc', relayHosts: '' });
+  await tick();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 0, 'settings callback must not emit a false 0 after snapshot when second fullList failed');
+  h.reporter.stop();
+});
+
+test('G1-RPT-01: startup fullList fails -> snapshot arrives -> second fullList pending -> heartbeat/settings emit 0 POST until fullList settles', async () => {
+  let resolveSecondList;
+  const secondListGate = new Promise((resolve) => { resolveSecondList = resolve; });
+  const h = harness([running('a')], {
+    onListCall(callNo) {
+      if (callNo === 1) throw new Error('startup rpc boom');
+      if (callNo === 2) return secondListGate;
+      return { entries: [{ agent: running('a') }], pageInfo: { hasMore: false, nextCursor: null } };
+    },
+  });
+  await h.reporter.start();
+  await tick();
+  h.snapshot();
+  await tick();
+  // Second fullList is still pending: heartbeat and settings callback MUST emit 0 POSTs.
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  h.settings.set({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc', relayHosts: '' });
+  await tick();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 0, 'no false 0 while second fullList is still in flight');
+  // Once the real fullList resolves, reporting resumes normally with state 1.
+  resolveSecondList({ entries: [{ agent: running('a') }], pageInfo: { hasMore: false, nextCursor: null } });
+  await tick();
+  h.timers.flushTimeouts();
+  await tick();
+  assert.equal(h.states().length, 1);
+  assert.equal(h.states()[0].body.state, '1');
+  h.reporter.stop();
+});
+
 // --- G1-09 (dispatch 100-B): projectless coverage via the opted-in lean connection ---------------
-// Host contract (audit 98-G1 §1.1, pinned 0.22.1 SDK): with projectless_workspaces opted in, the
+// Host contract (audit 117-G1, pinned 0.22.2 SDK): with projectless_workspaces opted in, the
 // host sends projectless agents as full list entries / upserts; without the opt-in it filters them
 // (upsert downgraded to remove). The opt-in itself is proven by the REAL hello capture in
 // tests/g1-09-projectless.test.mjs; these regressions prove counting/alerting handles projectless
