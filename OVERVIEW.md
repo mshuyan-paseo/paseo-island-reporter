@@ -33,7 +33,7 @@
 
 ## 版本说明
 
-### Unreleased
+### v0.1.17（2026-12-21）
 
 - 派单 125-Fix-Z101：同步共享母版脱敏门禁 `check-log-sanitize.mjs` 的 `console.*` 全覆盖（consoleRe 扩展至 log/warn/error/info/debug/dir/trace/table，并覆盖 `process.stdout/stderr.write` 全部生产日志出口）；本仓仅同步该门禁脚本，运行时代码零改动。
 - 派单 123-R42：`server/filter.ts` 新增 `resolveLocalParentId`（跨主机 `paseo.parent-server-id` 隔离），`server/classify.ts` 导出 `waitingCount` 并为 `classifyState` 增加可选上下文参数维持严格 5 级优先级，`server/transitions.ts` 实现同机活跃/待确认多层后代向主会话聚合（含环保护，排除 `closed`/`archivedAt`/`background`/`error`/普通 `idle`）与 `suppressedFinishedAt` 陈旧完成态抑制（防子会话刚结束到唤醒间隙假完成误震，真实完成 0ms 延迟），`server/reporter.ts` 传入 `serverId || undefined`；新增 `tests/r42-child-rollup.test.mjs` 与 `REQUIREMENTS.md` REQ-10 绑定。
