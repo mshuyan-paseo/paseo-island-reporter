@@ -113,23 +113,101 @@ export function formatSdkLog(obj: unknown, msg?: string, cap = 200): string {
 export interface SdkLoggerOptions {
   /** Output sink; production defaults to console.warn. Tests inject a recorder. */
   emit?: (line: string) => void;
-  /** Optional throttle predicate; defaults to shouldLogFailure (first + every 10th per level). */
+  /** Optional throttle predicate; defaults to shouldLogFailure (first + every 10th per level+stable message key). */
   shouldLog?: (streak: number) => boolean;
+  /** Optional LRU bound for the per-(level+message key) counters; default 64, minimum 1. */
+  maxKeys?: number;
+}
+
+/** Default upper bound of the per-key throttle table (bounded memory under adversarial unique messages). */
+export const SDK_LOGGER_MAX_KEYS = 64;
+
+/** SDK logger with a read-only diagnostic for its bounded key table (size only; never exposes messages). */
+export interface ThrottledSdkLogger extends SdkLogger {
+  trackedKeyCount(): number;
+}
+
+/**
+ * 派单 146-A：把 SDK 的稳定日志消息归一为计数键。msg 是 SDK 源码里的固定消息标签（如
+ * "Subscription failed"），绝不使用带 stack/error.message 的格式化输出。为防调用方在 msg
+ * 内插入绝对路径/时间/UUID 造成易变键：路径/凭据/邮箱先经共享脱敏器，再折叠 ISO 时间、日期、
+ * 时钟时间与 UUID；空白折叠。普通消息文字（含业务固定编号）保留原样。
+ */
+export function stableSdkMessageKey(msg: string): string {
+  let key = redactPrivateText(String(msg ?? ""), { ...LOG_REDACTION });
+  key = key
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<time>")
+    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b/g, "<time>")
+    .replace(/\s+/g, " ")
+    .trim();
+  return key;
+}
+
+interface SdkErrorIdentity {
+  name?: string;
+  code?: string;
+}
+
+/** Extract only stable error name/code (from Error or SDK `{err|error|cause}` wrapper), never message/path. */
+function sdkErrorIdentity(obj: unknown, depth = 0): SdkErrorIdentity {
+  if (depth > 3 || !obj || typeof obj !== "object") return {};
+  const rec = obj as Record<string, unknown>;
+  const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : undefined;
+  const rawCode = rec.code;
+  const code = typeof rawCode === "string" && rawCode.trim()
+    ? rawCode.trim()
+    : typeof rawCode === "number" && Number.isFinite(rawCode) ? String(rawCode) : undefined;
+  if (name || code) return { ...(name ? { name } : {}), ...(code ? { code } : {}) };
+  for (const field of ["err", "error", "cause"] as const) {
+    if (rec[field] && typeof rec[field] === "object") {
+      const nested = sdkErrorIdentity(rec[field], depth + 1);
+      if (nested.name || nested.code) return nested;
+    }
+  }
+  return obj instanceof Error ? { name: "Error" } : {};
+}
+
+/** Stable throttle key: level + normalized SDK msg, or error name/code when msg is absent. */
+function sdkThrottleKey(level: "info" | "warn" | "error", obj: unknown, msg?: string): string {
+  const messageKey = typeof msg === "string" ? stableSdkMessageKey(msg) : "";
+  let identity: string;
+  if (messageKey) {
+    identity = `msg:${messageKey}`;
+  } else {
+    const error = sdkErrorIdentity(obj);
+    identity = `error:${error.name ?? "Error"}:${error.code ?? "no-code"}`;
+  }
+  return `${level}\u0000${identity}`;
 }
 
 /**
  * RPT03: adapts the real @getpaseo/client Logger to the reporter's single hygiene funnel. Every
  * accepted call becomes one cappedDetail line (paths/credentials/emails hidden, <=200 chars);
- * debug stays a no-op like the SDK default; info/warn/error are throttled first + every 10th per
- * level so high-frequency subscription/reconnect failures cannot flood the host's 500-line ring.
+ * debug stays a no-op like the SDK default. 派单 146-A：info/warn/error 按“级别 + 稳定消息键”
+ * 各自计数（首次 + 每第 10 次），不同错误互不吞首次线索；键表最多 maxKeys（默认 64）项，按
+ * 最近最少使用（LRU）淘汰，任何消息洪水都不能让表无限增长。
  */
-export function createSdkLogger(options: SdkLoggerOptions = {}): SdkLogger {
+export function createSdkLogger(options: SdkLoggerOptions = {}): ThrottledSdkLogger {
   const emit = options.emit ?? ((line: string) => { console.warn(line); });
   const shouldLog = options.shouldLog ?? shouldLogFailure;
-  const streaks = { info: 0, warn: 0, error: 0 };
+  const rawMaxKeys = options.maxKeys;
+  const maxKeys = typeof rawMaxKeys === "number" && Number.isFinite(rawMaxKeys)
+    ? Math.max(1, Math.floor(rawMaxKeys))
+    : SDK_LOGGER_MAX_KEYS;
+  // Map insertion order is the LRU order: touch = delete + set; eviction removes the first (oldest) key.
+  const counters = new Map<string, number>();
   const record = (level: "info" | "warn" | "error") => (obj: object, msg?: string): void => {
-    streaks[level] += 1;
-    if (!shouldLog(streaks[level])) return;
+    const key = sdkThrottleKey(level, obj, msg);
+    const streak = (counters.get(key) ?? 0) + 1;
+    counters.delete(key);
+    counters.set(key, streak);
+    while (counters.size > maxKeys) {
+      const oldest = counters.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      counters.delete(oldest);
+    }
+    if (!shouldLog(streak)) return;
     emit(formatSdkLog(obj, msg));
   };
   return {
@@ -137,5 +215,6 @@ export function createSdkLogger(options: SdkLoggerOptions = {}): SdkLogger {
     info: record("info"),
     warn: record("warn"),
     error: record("error"),
+    trackedKeyCount: () => counters.size,
   };
 }
