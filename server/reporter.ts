@@ -342,6 +342,15 @@ export function createReporter(deps: ReporterDeps) {
       }
       firstListSucceeded = true; // G1-10: a completed full list is a known count (even when empty)
       recompute();
+      // RPT-R1 (dispatch 140-B): alert transitions consumed during the first-list blind window
+      // (applyUpdate -> recompute while firstListSucceeded=false) already set an unconfirmed token
+      // whose flushImmediately() was silently gated by postSnapshot. recompute() above sees no NEW
+      // transition, so without this flush the token waited for the 60s heartbeat. Deliver it now.
+      // Single-flight guard: an in-flight POST either already carries this token (sentToken is read
+      // at POST start) or a newer token queued mid-flight marked snapshotDirty via flushImmediately,
+      // so skipping here can neither lose nor duplicate the delivery. prunePendingAlerts() inside
+      // recompute() has already rolled the token back for viewed/recovered alerts (no back-send).
+      if (activeAlertToken !== confirmedAlertToken && !snapshotInFlight) flushImmediately();
     } catch (err) {
       // A transient RPC error must not become an uncaught rejection or block the heartbeat /
       // subscription rebuild; redacted + capped + throttled (G2-8). A superseded or stopped run

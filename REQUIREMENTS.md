@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-22`（派单 137-D：S3 旗舰用例因果措辞纠偏 + O1 代报 server-id 迟现周期重读 + O2 cappedDetail 严格限长含标记 + C1 舰队底线抬升 `>=0.22.2` + 母版门禁对齐）
+- 最后更新：`2026-12-22`（派单 140-B：RPT-R1 首拉盲窗告警令牌首拉成功后立即补发 + RPT-R2 relay 周期日志按故障期去重；上一轮 137-D：S3 因果措辞纠偏 + O1 周期重读 + O2 严格限长 + C1 底线抬升）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -40,10 +40,17 @@
   1. 告警立即取消去抖、单快照携带 alert_token；在途新告警只标 dirty 待补发；回退到已确认令牌。
   2. 目标模式中间态零延迟静默（派单 73-B）：`metadata["session-workbench-goal"]` 活跃（active=true、archivedAt=null）且未 stalled 时，任何中间回合结束（idle+finished）或等待续跑（loop running/waiting/resuming）一律分类 running，0 完成通知、0 额外 POST；静默草稿目标（无 loop、无 attention）返回 null 不占灵动岛；畸形/缺失 metadata 不抛错、按普通会话降级。宿主契约：Paseo 0.22.2 `agent_update` 与 `fullList` 的 agent 均携带完整 metadata。
   3. 零人为延迟（派单 73-B 批注 2 取消 3s 确认窗）：目标真正完成（active=false/已归档）、彻底 stalled 停摆、待审批、出错均 0 延迟通知；非目标会话 running→completed 保持既有 0 延迟立即告警；`server/transitions.ts`、`server/reporter.ts` 与既有单测相对 b202d99 零改动。
+  4. **首拉盲窗令牌零等待（RPT-R1，派单 140-B）**：启动首次 fullList 失败期间，订阅 update 经 recompute 消费的告警 transition 已置未确认令牌，但其立即 flush 被 `firstListSucceeded` 门控静默；首次 fullList 成功后若无新 transition，旧实现令牌要等 60s 心跳。现 fullList 成功后若仍有未确认令牌（`activeAlertToken !== confirmedAlertToken`）且无在途 POST 即立即 flush 一次。不重复震动（单飞守卫：在途 POST 要么已携带该令牌、要么更新令牌已经 flushImmediately 标 dirty 待补发，跳过不会丢失也不会重复）；不补发已消失告警（recompute 内 prunePendingAlerts 已把已查看/已恢复会话的令牌回退为已确认值）；拉取成功时上报仍未启用（enabled=false 等）则零 POST，启用后首个快照携带该令牌。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/reporter.test.mjs` :: `single-flight: a new alert during an in-flight POST does not issue a concurrent POST and is re-sent after it settles, preserving the new unconfirmed token`
   - `tests/reporter.test.mjs` :: `failed alert then session viewed during backoff rolls alert_token back to the confirmed empty token (no late vibration)`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R1: alert consumed during the first-list blind window is delivered immediately after the first successful fullList (no 60s wait)`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R1: blind-window delivery posts exactly ONE snapshot; heartbeat re-sends the confirmed token (no double vibration)`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R1: alert viewed during the blind window is never back-sent after the first successful fullList`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R1: alert recovered to running during the blind window is never back-sent after the first successful fullList`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R1: fullList success while a snapshot POST is in flight neither loses nor duplicates the unconfirmed token`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R1: first fullList success while reporting is still disabled posts nothing; enabling later delivers the pending token`
   - `tests/fix73b.test.mjs` :: `73B goal intermediate rounds classify running for every loop state (undefined/running/waiting/resuming)`
   - `tests/fix73b.test.mjs` :: `73B malformed/missing goal metadata never throws and degrades to normal-session classification`
   - `tests/fix73b.test.mjs` :: `73B reporter: goal completion race emits exactly one completed alert_token immediately (0 delay)`
@@ -115,6 +122,7 @@
   2. relay-manager 的 reconcile/start 失败日志与 index.server 的 start catch 同样收敛到共享 log-hygiene 脱敏限长函数（reconcile 连续失败节流、成功清零），不得裸打 err.message（派单 65-B / R2-G2-04）。
   3. 运行期订阅 error 回调日志同构节流（派单 134-A G2-RPT-01，含精准返工；派单 137-D S3 因果措辞纠偏）：**25 轮合成最坏时序**（error→越过 resubDelay 由回退 tick 成功重建但尚未收到数据）仅输出第 1/10/20 共 3 条 error 日志且 0 条误报 recovered；仅在收到健康 snapshot 或有效 upsert/remove update 数据时重置计数并在此前连续失败时输出恰好 1 条恢复日志（仅建立成功不重置），再次失败从第 1 条重新输出。**替身忠实度边界（S3）**：真实 SDK `@getpaseo/client/dist/connection/owned.js:159-181` 正常路径在 `subscribe()` 内**同步回放**缓冲 snapshot（`deliver(observer)` 后接 buffered updates），且 `ready` 仅在 accept 置 snapshot 后 resolve，故「重建成功但无数据」在正常路径**不可达**；真实边界是 `overflow` 分支（:163-172）——它不同步回放，而是 release 后重新 start 注册，该分支下才可能出现无数据重建。本仓测试替身的 `subscribe(o)` 只记录 observer、从不回放 snapshot，构造的是**合成最坏时序**，不是正常宿主行为的复现。**因果归因（S3）**：真正根治刷屏的是「失败节流（首条+每第10）+ 数据门控重置构成的抖动防护」；134-A 的重置判据返工安全，但在真实宿主正常路径上行为中性，不是刷屏的根治因（原文「避免真实抖动下每轮误报 recovered 造成 2× 刷屏」属过 claim，已纠偏）。
   4. **`cappedDetail` 严格限长含截断标记（O2，派单 137-D）**：截断标记计入 `cap` 上限，结果严格 `<= cap`（默认 200），与共享 `server/local-daemon-connection.ts` `redactAndCapLog` 的 G1-14 capText parity 一致；原 slice-then-append 形式产出 `cap+1` 字符。先脱敏后限长的顺序不变，跨界秘密不得残留任何片段；`cap <= 0` 返回空串；`detail.length <= cap` 时原文不截断。
+  5. **relay 周期日志按故障期去重（RPT-R2，派单 140-B）**：`relay-manager.ts` 的 "Relay reconcile skipped: settings not ready" 每次进入故障期只记一条（O1 45s tick 在身份缺失期间持续 reconcile，持续 invalid 不得按 tick 刷屏），settings 恢复 ready 即重置故障期，再次故障可再记一条；"Relay skip: … is the local host" 同一配置条目每跳过 episode 只记一条，条目移除后重新加入视为新 episode 可再记。实例增删/重启等真实生命周期事件日志不受影响。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/g2-behavior.test.mjs` :: `G2-8 HA POST failure logs throttled and recovery logged`
@@ -130,6 +138,8 @@
   - `tests/log-hygiene.test.mjs` :: `O2: redaction still runs before capping, so no partial secret survives the boundary`
   - `tests/log-hygiene.test.mjs` :: `O2: cappedDetail and the shared redactAndCapLog agree on the strict cap contract`
   - `tests/log-hygiene.test.mjs` :: `O2 anchor: redactSensitive still redacts bearer/pairs/userinfo/query and shouldLogFailure throttles`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R2: settings-not-ready logs once per failure episode across 45s ticks; recovery then re-failure logs again`
+  - `tests/fix140b-rpt.test.mjs` :: `RPT-R2: Relay skip local-host notice logs once per episode across repeated reconciles; remove then re-add logs again`
 
 ### REQ-09：server-id 迟现自动重读
 - 状态：`active`
@@ -180,6 +190,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 140-B，基线 dev `f31c20d` / v0.1.17，仅推 dev 不发版、不改版本号、不打 tag）：① **RPT-R1 首拉盲窗令牌零等待（先红后绿）**——`server/reporter.ts` fullList 成功分支在 recompute 后补「未确认令牌且无在途 POST 即立即 flush」，根治首拉失败盲窗内消费的告警 transition 要等 60s 心跳才送达；单飞守卫保证不丢失/不重复在途快照，prunePendingAlerts 保证已查看/已恢复告警不补发，禁用组合零 POST、启用后送达。② **RPT-R2 relay 周期日志故障期去重（先红后绿）**——`server/relay-manager.ts` "settings not ready" 每故障期一条（恢复重置）、"Relay skip 本机" 每跳过 episode 一条（移除再加可再记），根治 O1 45s tick 双故障态 ~80 行/小时刷屏。新增 `tests/fix140b-rpt.test.mjs` 8 条用例（R1 核心 2 + 防护 4、R2 2）。先红后绿：旧代码 4 红（R1 核心 2 + R2 2）/4 绿 → 修后 targeted 8/8、全量 170/170 全绿。REQ-03 新增验收 4 补绑 6 条、REQ-08 新增验收 5 补绑 2 条；OVERVIEW Unreleased 与「上报」段同步。出口表核对：本仓 server-only 无 RPC/工具/UI 出口，日志错误源为固定文案连接错误/网络错误/HA URL，文件读取 fail-safe，无主目录泄漏面（依据见 fix-140b 报告）。证据见 `artifacts/self-check-133/fix-140b/`（不入 Git）。
 - `2026-12-22`（派单 137-D，基线 dev `594300b` / v0.1.17，仅推 dev 不发版、不改版本号、不打 tag）：① **S3 因果措辞纠偏（叙述层，行为断言零削弱）**——`tests/reporter.test.mjs` G2-RPT-01 旗舰用例标题由「25 real flapping cycles」改为「25 synthetic worst-case flapping cycles」，并补注真实 SDK `owned.js:159-181` 正常路径 `subscribe()` 同步回放 snapshot（故「重建成功但无数据」正常路径不可达）与 `overflow` 分支（:163-172）不同步回放的真实边界，明确本仓替身只记录 observer、构造的是合成最坏时序；REQ-08 验收 3 与 OVERVIEW 同步把根治刷屏的因果准确表述为「失败节流 + 抖动防护」，并标注 134-A 重置判据返工在真实宿主正常路径行为中性、非刷屏根治因。② **O1 代报 server-id 迟现周期重读（先红后绿）**——`server/relay-manager.ts` 补齐与本机 G2-9 回退 tick 对称的周期重读（`FALLBACK_TICK_MS` 45s，身份缺失期间 arm、拿到即 clear、`stop()` 必清），根治「迟现 + 无设置变更 → 代报永久聋」；「Relay idle」提示改为每轮空闲只记一次，避免新周期 tick 造成 ~80 行/小时刷屏。新增 5 条用例（迟现恢复、迟现仍跳过本机、持续缺失不刷屏、stop 清理零泄漏、启动即在位不 arm）。③ **O2 `cappedDetail` 严格限长含标记（先红后绿）**——`server/log-hygiene.ts` 截断标记计入 `cap`，结果严格 `<= cap`（默认 200），对齐共享 `redactAndCapLog` 的 G1-14 capText parity；先脱敏后限长顺序不变，`cap <= 0` 返回空串。新增 `tests/log-hygiene.test.mjs` 6 条用例（默认 cap、边界族、恰好/低于 cap 不截断、跨界秘密不残留、与共享函数 parity、既有脱敏与节流锚）。先红后绿：旧代码 9 红（O2 5 + O1 4）/11 绿 → 修后 targeted 20/20 全绿。④ **C1 底线抬升**——`paseo-plugin.json` `requirements.paseo` `>=0.22.0` → `>=0.22.2`（手改，`sync-gates --apply` 不写清单），OVERVIEW 现时态底线同步。⑤ **母版对齐**——`sync-gates --apply` 同步 5 个门禁脚本 + release/release-selftest + 共享 `server/local-daemon-connection.ts`（137-M 的 S9 主目录脱敏与 JSON 引号键脱敏升级）+ `package.json paseoGates.sanitizers`。REQ-08 新增验收 4 并补绑 6 条，REQ-09 原始需求扩至代报侧、新增验收 2 并补绑 5 条。证据见 `artifacts/self-check-133/fix-137d/`（不入 Git）。
 - `2026-12-22`：派单 134-A 精准返工（仅 `paseo-island-reporter`，仅推 dev 不发版）：根治 `G2-RPT-01` 重置判据缺陷——删除 `subscribeDirectory()` 建立成功末尾的 `resetSubErrorStreak()`，改为仅在订阅实际收到健康目录数据时重置（`snapshot` 回调已有 + `update` 回调收到有效 `upsert`/`remove` 时同步重置，与 `resubDelay = 5000` 同一健康判据）。原实现在真实抖动（error→重建成功→收到数据前再 error）下每轮误报 1 条 `recovered` 并归零，使日志从每轮 1 条放大为 2 条（2× 刷屏）。`tests/reporter.test.mjs` 将 G2-RPT-01 升级为 25 轮真实抖动最坏时序对抗（断言仅第 1/10/20 共 3 条 error、0 条误报 recovered，健康 snapshot 后恰好 1 条 `recovered after 25 error(s)`，再 error 才回 x1）并新增有效 upsert/remove 重置用例。先红后绿：ba78d3f 上 151 用例 148 绿 3 红（恰为 3 条 G2-RPT-01），修复后 151/151 全绿；G2-RPT-02/03 逻辑零改动。REQ-08 场景 3 与绑定、OVERVIEW Unreleased 措辞同步。红基线追加留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`。
 - `2026-12-22`：派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：先红后绿修复 `G2-RPT-01`（运行期订阅 error 回调引入与 `subEstablishFailures` 同构的 `subErrorFailures` 节流计数，首条+每第10；重置判据见同日精准返工条目——仅健康 snapshot/update 数据重置）、`G2-RPT-02`（`fullList()` 分页加代次与窗口增量记录，分页 await 期间 applyUpdate 变更记于窗口 map，refill 后按序回放覆盖，stop 清理窗口状态）、`G2-RPT-03`（实例级 `stopController`，`stop()` 立即 abort 在途 POST，`postJson` 经 `AbortSignal.any` 关联 stop 信号+15s 超时，stop 中止静默退出：不打日志/不排重试/不更新失败计数）。REQ-01/06/08 验收场景与绑定同步；`tests/reporter.test.mjs` 新增最坏时序回归。红基线留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`（150 用例 146 绿 4 红，恰为新增用例）。OVERVIEW.md 版本说明顶部新增 Unreleased。

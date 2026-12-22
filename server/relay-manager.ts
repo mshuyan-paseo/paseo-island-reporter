@@ -67,6 +67,15 @@ export function createRelayManager(deps: RelayManagerDeps) {
   // The idle notice is logged once per idle episode, not once per re-read tick (a 45s tick would
   // otherwise emit ~80 homogeneous lines/hour and evict the daemon's diagnostic buffer).
   let serverIdIdleLogged = false;
+  // RPT-R2 (dispatch 140-B): the settings-not-ready notice follows the same episode contract —
+  // once per failure episode (the O1 45s tick re-reconciles while the identity is absent, so an
+  // unthrottled line per reconcile would flood under sustained invalid settings); a ready read
+  // resets the episode so a later failure logs again.
+  let settingsNotReadyLogged = false;
+  // RPT-R2 (dispatch 140-B): the local-host skip notice is logged once per skip episode, not on
+  // every reconcile while the config keeps the local entry. Removing the entry ends the episode;
+  // re-adding it logs again.
+  const localSkipLogged = new Set<string>();
 
   function clearServerIdRetry(): void {
     if (serverIdRetryTimer !== null) timers.clearInterval(serverIdRetryTimer);
@@ -111,9 +120,13 @@ export function createRelayManager(deps: RelayManagerDeps) {
     const state = await settings.read();
     if (stopped) return;
     if (state.status !== "ready") {
-      log("Relay reconcile skipped: settings not ready");
+      if (!settingsNotReadyLogged) {
+        log("Relay reconcile skipped: settings not ready");
+        settingsNotReadyLogged = true;
+      }
       return;
     }
+    settingsNotReadyLogged = false;
     if (!localServerId) {
       if (!serverIdIdleLogged) {
         log("Relay idle: local serverId unavailable");
@@ -122,9 +135,17 @@ export function createRelayManager(deps: RelayManagerDeps) {
       return;
     }
     const wanted = new Map<string, RelayHost>();
-    for (const entry of parseRelayHosts(state.values.relayHosts)) {
+    const entries = parseRelayHosts(state.values.relayHosts);
+    const present = new Set(entries.map((entry) => entry.serverId));
+    for (const id of [...localSkipLogged]) {
+      if (!present.has(id)) localSkipLogged.delete(id);
+    }
+    for (const entry of entries) {
       if (entry.serverId === localServerId) {
-        log(`Relay skip: ${entry.serverId} is the local host (single writer per sensor)`);
+        if (!localSkipLogged.has(entry.serverId)) {
+          log(`Relay skip: ${entry.serverId} is the local host (single writer per sensor)`);
+          localSkipLogged.add(entry.serverId);
+        }
         continue;
       }
       wanted.set(entry.serverId, entry);
