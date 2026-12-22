@@ -209,16 +209,43 @@ export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaem
     capabilities: { projectless_workspaces: true },
     transportFactory: createLocalDaemonTransportFactory(home),
   });
+  // 派单 143-A RPT01（audit-142-z1 必修）：真实 SDK 0.22.2 在 reconnect.enabled 下首次 connect()
+  // 遇到传输错误/握手超时只会调度内建退避重连，永不 reject；stop 时 reporter 尚未持有 daemon
+  // 句柄，无法关闭。创建 client 后、connect() 之前就把停止信号接到 client.close()：close() 会
+  // 同步 rejectConnect、清除 reconnectTimeout 与连接尝试定时器；监听保留到连接 close 时移除。
+  const abortError = () => Object.assign(new Error("Daemon connect aborted"), { name: "AbortError", code: "ABORT_ERR" });
+  const onAbort = () => { void client.close().catch(() => {}); };
+  let abortListenerActive = false;
+  const detachAbort = () => {
+    if (abortListenerActive) {
+      signal.removeEventListener("abort", onAbort);
+      abortListenerActive = false;
+    }
+  };
+  if (signal.aborted) {
+    await client.close().catch(() => {});
+    throw abortError();
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  abortListenerActive = true;
   try {
     await client.connect();
   } catch (err) {
+    detachAbort();
     await client.close().catch(() => {});
+    if (signal.aborted) throw abortError();
     throw err;
+  }
+  if (signal.aborted) {
+    detachAbort();
+    await client.close().catch(() => {});
+    throw abortError();
   }
   const api = createPaseoApi(client, { signal });
   return {
     api,
     close: async () => {
+      detachAbort();
       await api.dispose().catch(() => {});
       await client.close().catch(() => {});
     },

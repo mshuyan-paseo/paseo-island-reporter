@@ -27,7 +27,7 @@
 
 - 只读官方代理目录与快照字段；不读取 daemon 私有会话文件，不通过 execCommand 调 CLI 取数（仅只读 `server-id` 用于实体命名，与 question-push 同一先例）。
 - 只上报主会话；本机与跨主机子会话绝不独立计数（代报实例同样按目标主机的会话字段判定，并通过 `resolveLocalParentId` 传入 `serverId || undefined` 仅聚合目标主机自身的活跃/待确认后代子会话，避免跨主机 ID 冲突误拉起）。快照 attributes 携带 `reporter`（写入方主机的 serverId），用于核验同一传感器只有一个写入方；HA 侧模板与自动化对属性均为宽松读取，新增属性不影响既有汇总。
-- HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；stop() 立即中止在途快照 POST，停止后零迟到写入；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。
+- HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；stop() 立即中止在途快照 POST，停止后零迟到写入；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。派单 143-A：RPT01 连接建立阶段（含 relay 路由等待）即把 stop 信号接到真实 SDK `client.close()`/routed dispose，取消后清除内建重连定时器、无残留拨号且移除监听；RPT02 盲窗补发只在首次 fullList 由失败转成功触发一次，稳态成功不重置 3s/8s/15s 重试预算。
 - projectless 上游边界：本机自有 lean 连接已 opt-in `projectless_workspaces`；代报（relayHosts）实例经官方 `hosts.client(serverId)` 路由，远端连接的能力声明由宿主控制（当前仅 archiveWarnings），远端主机的 projectless 会话对代报仍不可见——属上游边界，不自建第二客户端绕行。
 - 支持 Paseo `>=0.22.2`（舰队统一底线，派单 137-D 抬升），server-only，无客户端 UI，不修改宿主程序文件。
 
@@ -35,6 +35,7 @@
 
 ### Unreleased
 
+- 派单 143-A（audit-142-z1 §3.4 RPT01 必修 / RPT02 建议，基线 dev `a40f9ea`，仅推 dev 不发版）：① `RPT01`：真实 0.22.2 SDK 在 `reconnect.enabled` 下首次 `connect()` 遇错只排内建退避重连、不 reject；`server/daemon.ts connectLocalDaemon(signal)` 创建 client 后、`await connect()` 前即注册 `abort→client.close()`（已 abort 立即 close 并抛 AbortError；成功后保留监听至连接 close 并移除，close 幂等）；`server/relay.ts connectRoutedDaemon(serverId,signal)` 在 `hosts.client()` 路由建立阶段同接停止信号：等待 origin 打开远端路由期间 abort 立即 AbortError 拒绝、关闭 origin/local、迟到 routed API dispose，成功后 abort 接 routed.dispose()+local.close()，close 移除监听；`server/reporter.ts attemptConnect` 对 stop 取消静默收尾不记失败不排自有重试。真实 0.22.2 SDK 回归 4 例先红 0/4 后绿 4/4：回环端点接受即断，abort 后 SDK 定时器清空、监听零残留、2.6s 内零新拨号；relay 真实 origin 握手后路由请求无响应时 abort 有界拒绝且零残留；reporter pending stop 后 start 收尾。② `RPT02`：`server/reporter.ts fullList()` 以 `closedFirstListBlindWindow = !firstListSucceeded` 限定只有首次失败→成功才可在未确认令牌且无在途 POST 时 `flushImmediately()`；后续稳态成功不得再补发或重置预算。对抗回归 3 例先红 2 后绿 3/3：订阅不健康 + 未确认告警 + HA 持续失败时，3s→8s→15s 预算恰好一轮，耗尽后多轮 45s tick 零 POST/零 timer，随后心跳只兜底一次；稳态 snapshot 重同步不抢占在途重试；首次盲窗补发正向契约保持。证据 `artifacts/self-check-133/fix-143a/`（不入 Git）。
 - 派单 140-B（R46 终审立项根治，仅推 dev 不发版、不改版本号、不打 tag）：
   - `RPT-R1`（先红后绿）：`server/reporter.ts` fullList 成功分支补「未确认告警令牌且无在途 POST 即立即 flush」。此前启动首拉失败盲窗内订阅更新消费的告警转换已置令牌，但立即 flush 被 `firstListSucceeded` 门控静默，首拉成功后无新转换时令牌要等 60s 心跳才送达（REQ-03 零延迟边缘缺口）。单飞守卫保证在途快照不丢失不重复，`prunePendingAlerts` 保证已查看/已恢复告警不补发；覆盖「拉取成功时上报仍未启用」组合。新增 6 条用例（核心 2 + 防护 4）。
   - `RPT-R2`（先红后绿）：`server/relay-manager.ts` "settings not ready" 日志按故障期去重（每次进入故障只记一条，恢复 ready 重置，再次故障可再记），根治 O1 45s tick + 持续 invalid 双故障态约 80 行/小时刷屏；同文件 "Relay skip: … is the local host" 同样按跳过 episode 去重（条目移除后重新加入可再记）。新增 2 条用例。

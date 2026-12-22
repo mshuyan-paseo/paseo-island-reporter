@@ -340,6 +340,9 @@ export function createReporter(deps: ReporterDeps) {
         log(`Full list recovered after ${listFailStreak} failure(s)`);
         listFailStreak = 0;
       }
+      // 派单 143-A RPT02：只在 firstListSucceeded 由 false→true 的首次成功记录“盲窗刚关闭”，
+      // 后续稳态 fullList 成功不得再次补发或重置 3s/8s/15s 重试预算。
+      const closedFirstListBlindWindow = !firstListSucceeded;
       firstListSucceeded = true; // G1-10: a completed full list is a known count (even when empty)
       recompute();
       // RPT-R1 (dispatch 140-B): alert transitions consumed during the first-list blind window
@@ -350,7 +353,7 @@ export function createReporter(deps: ReporterDeps) {
       // at POST start) or a newer token queued mid-flight marked snapshotDirty via flushImmediately,
       // so skipping here can neither lose nor duplicate the delivery. prunePendingAlerts() inside
       // recompute() has already rolled the token back for viewed/recovered alerts (no back-send).
-      if (activeAlertToken !== confirmedAlertToken && !snapshotInFlight) flushImmediately();
+      if (closedFirstListBlindWindow && activeAlertToken !== confirmedAlertToken && !snapshotInFlight) flushImmediately();
     } catch (err) {
       // A transient RPC error must not become an uncaught rejection or block the heartbeat /
       // subscription rebuild; redacted + capped + throttled (G2-8). A superseded or stopped run
@@ -510,6 +513,8 @@ export function createReporter(deps: ReporterDeps) {
       daemon = await connect(stopController.signal);
       connectFailStreak = 0;
     } catch (err) {
+      // 派单 143-A RPT01：stop() 主动 abort 使真实 SDK connect() 拒绝是正常取消，不记失败、不排重试。
+      if (stopped) return;
       connectFailStreak += 1;
       if (shouldLogFailure(connectFailStreak)) log(`Daemon connect failed (x${connectFailStreak}): ${cappedDetail(err)}`);
       if (!stopped) {

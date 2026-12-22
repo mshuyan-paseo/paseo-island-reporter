@@ -62,17 +62,71 @@ export function parseRelayHosts(raw: unknown): RelayHost[] {
  */
 export async function connectRoutedDaemon(serverId: string, signal: AbortSignal): Promise<LocalDaemon> {
   const local = await connectLocalDaemon(signal);
-  let routed: PaseoApi;
-  try {
-    routed = await local.api.hosts.client(serverId);
-  } catch (err) {
+  // 派单 143-A RPT01：relay 代报路径同样在获得 routed 句柄前就接入停止信号。hosts.client()
+  // 等待 origin 打开远端路由期间若 stop 先到，必须立即拒绝并在路由迟到 resolved 时 dispose，
+  // 不能留下 pending RPC/路由 scope；成功后信号仍接到 routed.dispose()+local.close()，close 移除监听。
+  const abortError = () => Object.assign(new Error("Relay daemon connect aborted"), { name: "AbortError", code: "ABORT_ERR" });
+  let routed: PaseoApi | null = null;
+  let rejectPending: ((error: unknown) => void) | null = null;
+  let listening = false;
+  const detachAbort = () => {
+    if (listening) {
+      signal.removeEventListener("abort", onAbort);
+      listening = false;
+    }
+  };
+  const onAbort = () => {
+    const reject = rejectPending;
+    rejectPending = null;
+    if (reject) reject(abortError());
+    const current = routed;
+    if (current) void current.dispose().catch(() => {});
+    void local.close().catch(() => {});
+  };
+  if (signal.aborted) {
     await local.close().catch(() => {});
+    throw abortError();
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
+  listening = true;
+  let api: PaseoApi;
+  try {
+    const connecting = local.api.hosts.client(serverId);
+    api = await new Promise<PaseoApi>((resolve, reject) => {
+      rejectPending = reject;
+      void connecting.then((value) => {
+        if (signal.aborted || rejectPending === null) {
+          void value.dispose().catch(() => {});
+          return;
+        }
+        rejectPending = null;
+        routed = value;
+        resolve(value);
+      }, (error) => {
+        if (rejectPending === null) return;
+        rejectPending = null;
+        reject(error);
+      });
+    });
+  } catch (err) {
+    detachAbort();
+    rejectPending = null;
+    await local.close().catch(() => {});
+    if (signal.aborted) throw abortError();
     throw err;
   }
+  if (signal.aborted) {
+    detachAbort();
+    await api.dispose().catch(() => {});
+    await local.close().catch(() => {});
+    throw abortError();
+  }
   return {
-    api: routed,
+    api,
     close: async () => {
-      await routed.dispose().catch(() => {});
+      detachAbort();
+      rejectPending = null;
+      await api.dispose().catch(() => {});
       await local.close().catch(() => {});
     },
   };
