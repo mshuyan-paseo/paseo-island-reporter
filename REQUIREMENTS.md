@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-21`
+- 最后更新：`2026-12-22`
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -12,9 +12,11 @@
 - 原始需求：用户希望 iPhone 灵动岛实时看到本机 Paseo 主会话的活跃数量与状态，变化约 1s 内送达 HA，另有心跳兜底。
 - 验收场景与真实宿主契约：
   1. 真实目录订阅驱动变化，去抖后 POST `{haUrl}/api/states/sensor.paseo_island_<slug>`，state 为活跃数、attributes 含会话列表。
+  2. fullList 分页对账不得覆盖更新的订阅更新（派单 134-A G2-RPT-02）：分页 await 期间经 applyUpdate 到达的变更（新建/状态更新/删除）记录于窗口 map，`agents.clear()` 填充 collected 后按序回放覆盖；代次守卫使更新的 fullList 取代旧在途代次，stop 清理窗口状态；最坏时序下旧页（如旧 running）不得回退窗口内更新。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/reporter.test.mjs` :: `debounced snapshot POST after change, correct slug and state count`
+  - `tests/reporter.test.mjs` :: `G2-RPT-02: fullList pagination cannot overwrite updates arriving in its await window (worst-case timing)`
 
 ### REQ-02：只报主会话，排除子/背景/归档/closed
 - 状态：`active`
@@ -87,10 +89,12 @@
 - 原始需求：网络受限主机（如 cage）不装/不启用上报，由公司-pc 经本机 daemon 路由代报其传感器；同一传感器单一写入方，本机 serverId 不被代报。
 - 验收场景与真实宿主契约：
   1. 代报实例写目标 slug、hostLabel 用配置名、reporter 属性为写入方；本机 serverId 跳过；停止/移除不写 HA。
+  2. stop() 立即中止在途快照 POST（派单 134-A G2-RPT-03）：实例级 stopController，每次 postJson 的 AbortSignal 经 `AbortSignal.any` 关联 stop 信号与 15s 超时；stop 时信号立即 aborted，0 迟到写入、0 失败日志、0 重试排队、不更新失败计数。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/relay.test.mjs` :: `manager never relays the local host and stops everything on stop()`
   - `tests/reporter.test.mjs` :: `relay instance uses target serverId slug and configured hostLabel; reporter attribute is the writer`
+  - `tests/reporter.test.mjs` :: `G2-RPT-03: stop() aborts an in-flight snapshot POST immediately — zero late writes, zero error logs, zero retries`
 
 ### REQ-07：订阅重建单飞防泄漏
 - 状态：`active`
@@ -109,12 +113,15 @@
 - 验收场景与真实宿主契约：
   1. 先脱敏再限长 200；首条+每第10节流、成功重置+恢复日志；无订阅分支有日志+退避。
   2. relay-manager 的 reconcile/start 失败日志与 index.server 的 start catch 同样收敛到共享 log-hygiene 脱敏限长函数（reconcile 连续失败节流、成功清零），不得裸打 err.message（派单 65-B / R2-G2-04）。
+  3. 运行期订阅 error 回调日志同构节流（派单 134-A G2-RPT-01）：连续 25 次 error 仅输出第 1/10/20 条；订阅建立/快照成功重置计数并在此前连续失败时输出 1 条恢复日志，再次失败从第 1 条重新输出。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/g2-behavior.test.mjs` :: `G2-8 HA POST failure logs throttled and recovery logged`
   - `tests/g2-behavior.test.mjs` :: `G2-7 no-subscription branch logs and backs off`
   - `tests/fix65b.test.mjs` :: `R2-G2-04 relay reconcile/start failure logs are redacted and capped (C2)`
   - `tests/g2-behavior.test.mjs` :: `G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next failure logs immediately as x1`
+  - `tests/reporter.test.mjs` :: `G2-RPT-01: runtime subscription error logs throttle first+every-10th and reset with one recovery log on re-establish`
+  - `tests/reporter.test.mjs` :: `G2-RPT-01: snapshot success resets the runtime error streak with one recovery log`
 
 ### REQ-09：server-id 迟现自动重读
 - 状态：`active`
@@ -159,6 +166,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`：派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：先红后绿修复 `G2-RPT-01`（运行期订阅 error 回调引入与 `subEstablishFailures` 同构的 `subErrorFailures` 节流计数，首条+每第10，建立/快照成功重置并输出 1 条恢复日志）、`G2-RPT-02`（`fullList()` 分页加代次与窗口增量记录，分页 await 期间 applyUpdate 变更记于窗口 map，refill 后按序回放覆盖，stop 清理窗口状态）、`G2-RPT-03`（实例级 `stopController`，`stop()` 立即 abort 在途 POST，`postJson` 经 `AbortSignal.any` 关联 stop 信号+15s 超时，stop 中止静默退出：不打日志/不排重试/不更新失败计数）。REQ-01/06/08 验收场景与绑定同步；`tests/reporter.test.mjs` 新增 4 条最坏时序回归。红基线留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`（150 用例 146 绿 4 红，恰为新增用例）。OVERVIEW.md 版本说明顶部新增 Unreleased。
 - `2026-12-21`：派单 123-R42（主会话活跃子会话状态聚合与陈旧完成态抑制，仅推 dev 不发版）：新增 REQ-10 与 `tests/r42-child-rollup.test.mjs`（10 条用例先红后绿）；`server/filter.ts` 新增 `resolveLocalParentId`（跨主机 `paseo.parent-server-id` 隔离），`server/classify.ts` 导出 `waitingCount` 并为 `classifyState` 增可选上下文参数维持严格 5 级优先级，`server/transitions.ts` 新增多层后代聚合（带环保护、排除 `closed`/`archived`/`background`/`error`/普通 `idle`）与 `suppressedFinishedAt` 陈旧完成态抑制，`server/reporter.ts` 传入 `serverId || undefined`。红基线留证 `artifacts/self-check-0222/fix-123-r42/red-baseline.log`。
 - `2026-12-21`：派单 120-A（0.22.2 全量自检根治，仅推 dev 不发版）：先红后绿修复 `G1-RPT-01`（删除 `snapshot` 回调提前置位 `firstListSucceeded = true`）、`G1-RPT-02`（`fullList()` 成功分支对称重置 `listFailStreak` 并打恢复日志）、`G1-RPT-04`（重连重读 `paseo.pid` 与 `socket.terminate()` 句柄释放）；`G1-RPT-03` SDK（client/plugin）升至 `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；同步清理 `G1-MASTER-04` 旧 `readLocalCredentialText`/`legacyLocalCredential`/`sockPath` 引用。红基线留证 `artifacts/self-check-0222/fix-120-a/red-baseline.log`。
 - `2026-12-20`：派单 100-B（G1-09/G1-10，仅推 dev 不发版）。G1-09：server/daemon.ts 自有 lean 连接 opt-in projectless_workspaces（公开能力路径，真实 hello 捕获先红后绿），REQ-02 新增验收场景 2 与 3 条绑定；代报经 hosts.client 的上游边界在 OVERVIEW 如实注明。G1-10：server/reporter.ts 新增 firstListSucceeded 门控，启动期首拉失败时心跳/设置回调不发假 0 快照，REQ-05 新增验收场景 2 与 3 条绑定（含已知为空不门控的锚用例）；既有场景 7 用例按新契约改写（断言不削弱）。清单 requirements.paseo 升至 >=0.22.0；共享 local-daemon-connection.ts 经 sync-gates --apply 同步 G1-14 严格限长（标记计入上限）；门禁模板同步 check-log-sanitize process.write 覆盖与 release managed-install 强制。依据 artifacts/optimize-check-97/audit-98-g1.md §4 与 paseo-island/dispatch-100b-cho-reporter.md。

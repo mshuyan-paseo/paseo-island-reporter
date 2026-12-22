@@ -947,3 +947,131 @@ test('subscription establishment failure logs once, throttles by failure count, 
   assert.equal(establishLogs().length, 3, 'failure after recovery logs again as first');
   h.reporter.stop();
 });
+
+// --- Dispatch 134-A / G2-RPT-01: runtime subscription error log throttle ------------------------
+// The runtime error callback used to log unconditionally on every loss (audit-133-g2 §5: ~80
+// homogeneous lines/hour under sustained flapping evict the daemon's 500-line diagnostic buffer).
+// Contract now mirrors subEstablishFailures: first + every 10th, reset on establishment/snapshot
+// success with ONE recovery log when a consecutive-error streak preceded it.
+
+test('G2-RPT-01: runtime subscription error logs throttle first+every-10th and reset with one recovery log on re-establish', async () => {
+  const base = Date.parse('2026-12-18T10:00:00Z');
+  const h = harness([running('a')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
+  // Worst case: 25 consecutive runtime error callbacks with no successful establishment or
+  // snapshot between them (a flapping transport delivering repeated error frames).
+  for (let i = 1; i <= 25; i += 1) { h.error(); await tick(); }
+  assert.equal(errorLogs().length, 3, 'only errors #1/#10/#20 log among 25 consecutive failures');
+  assert.ok(errorLogs()[0].includes('x1'), 'first line carries count 1');
+  assert.ok(errorLogs()[1].includes('x10'), 'tenth line carries count 10');
+  assert.ok(errorLogs()[2].includes('x20'), 'twentieth line carries count 20');
+  // Recovery: a successful re-establishment resets the streak and logs exactly one recovery line.
+  h.setNow(base + 60_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick();
+  await tick();
+  const recoveryLogs = h.logs.filter((m) => m.includes('Directory subscription recovered'));
+  assert.equal(recoveryLogs.length, 1, 'one recovery log after the consecutive-error streak');
+  assert.equal(errorLogs().length, 3, 'recovery adds no error line');
+  // The next failure logs again as a first failure.
+  h.error();
+  await tick();
+  assert.equal(errorLogs().length, 4, 'failure after recovery logs again');
+  assert.ok(errorLogs()[3].includes('x1'), 'streak restarted at 1');
+  h.reporter.stop();
+});
+
+test('G2-RPT-01: snapshot success resets the runtime error streak with one recovery log', async () => {
+  const h = harness([running('a')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
+  h.error(); h.error(); h.error();
+  await tick();
+  assert.equal(errorLogs().length, 1, 'three consecutive errors log only the first');
+  // A snapshot frame delivered after the error burst (worst-case late frame) is healthy data:
+  // it resets the streak and logs exactly one recovery line.
+  h.snapshot();
+  await tick();
+  await tick();
+  const recoveryLogs = h.logs.filter((m) => m.includes('Directory subscription recovered'));
+  assert.equal(recoveryLogs.length, 1, 'snapshot success logs one recovery line');
+  h.error();
+  await tick();
+  assert.equal(errorLogs().length, 2, 'next error logs as first again');
+  assert.ok(errorLogs()[1].includes('x1'), 'streak restarted at 1');
+  h.reporter.stop();
+});
+
+// --- Dispatch 134-A / G2-RPT-02: fullList pagination must not overwrite in-window updates --------
+
+test('G2-RPT-02: fullList pagination cannot overwrite updates arriving in its await window (worst-case timing)', async () => {
+  // The resync fullList page is held suspended; while it waits, real subscription updates land
+  // (status update + creation + removal). The page then returns the OLD snapshot (a,b running).
+  let releasePage = null;
+  const stalePage = { entries: [{ agent: running('a') }, { agent: running('b') }], pageInfo: { hasMore: false, nextCursor: null } };
+  const h = harness([running('a'), running('b')], {
+    onListCall: (n) => {
+      if (n === 2) return new Promise((resolve) => { releasePage = () => resolve(stalePage); });
+      return { entries: [{ agent: running('a') }, { agent: running('b') }], pageInfo: { hasMore: false, nextCursor: null } };
+    },
+  });
+  await h.reporter.start(); // list call 1: startup fullList (a,b running)
+  h.timers.flushTimeouts();
+  await tick();
+  h.snapshot(); // resync -> list call 2 suspended in its pagination await window
+  await tick();
+  assert.ok(releasePage, 'second fullList page is in flight');
+  // Real updates arrive while the page is suspended.
+  h.upsert(completed('a')); // status update: a finished
+  h.upsert(running('c')); // creation: c appears
+  h.remove('b'); // removal: b disappears
+  await tick();
+  releasePage(); // the OLD page (a,b running; no c) lands late
+  await tick();
+  await tick();
+  h.timers.fireInterval(HEARTBEAT_MS); // force a snapshot of the reconciled state
+  await tick();
+  const last = h.states()[h.states().length - 1];
+  const byId = Object.fromEntries(last.body.attributes.sessions.map((s) => [s.id, s.state]));
+  assert.equal(byId.a, 'completed', 'the in-window completion is not reverted to running by the old page');
+  assert.equal(byId.c, 'running', 'the in-window creation survives the old page refill');
+  assert.equal(byId.b, undefined, 'the in-window removal is not resurrected by the old page');
+  assert.equal(last.body.state, '2', 'count reflects a + c, not the stale page');
+  h.reporter.stop();
+});
+
+// --- Dispatch 134-A / G2-RPT-03: stop() aborts an in-flight snapshot POST ------------------------
+
+test('G2-RPT-03: stop() aborts an in-flight snapshot POST immediately — zero late writes, zero error logs, zero retries', async () => {
+  let capturedSignal = null;
+  const h = harness([running('a')], {
+    // Faithful fetch stand-in: suspends until settled and rejects with AbortError when the
+    // request signal aborts (exactly what real fetch does).
+    fetchImpl: (url, init) => {
+      capturedSignal = init.signal;
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })));
+      });
+    },
+  });
+  await h.reporter.start();
+  h.timers.flushTimeouts(); // debounce fires -> snapshot POST in flight (suspended)
+  await tick();
+  assert.ok(capturedSignal, 'snapshot POST is in flight');
+  assert.equal(capturedSignal.aborted, false, 'not aborted while running');
+  const callsBefore = h.calls.length;
+  const logsBefore = h.logs.length;
+  h.reporter.stop();
+  assert.equal(capturedSignal.aborted, true, 'stop() aborts the in-flight POST signal immediately');
+  await tick();
+  await tick(); // let the abort rejection settle
+  assert.equal(h.calls.length, callsBefore, 'no late write after stop');
+  assert.equal(h.logs.length, logsBefore, 'no failure log for the stop-aborted POST');
+  assert.equal(h.timers.pendingTimeouts(), 0, 'no retry queued after stop');
+  assert.deepEqual(h.timers.pendingIntervals(), [], 'heartbeat/tick cleared');
+});

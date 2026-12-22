@@ -27,11 +27,15 @@
 
 - 只读官方代理目录与快照字段；不读取 daemon 私有会话文件，不通过 execCommand 调 CLI 取数（仅只读 `server-id` 用于实体命名，与 question-push 同一先例）。
 - 只上报主会话；本机与跨主机子会话绝不独立计数（代报实例同样按目标主机的会话字段判定，并通过 `resolveLocalParentId` 传入 `serverId || undefined` 仅聚合目标主机自身的活跃/待确认后代子会话，避免跨主机 ID 冲突误拉起）。快照 attributes 携带 `reporter`（写入方主机的 serverId），用于核验同一传感器只有一个写入方；HA 侧模板与自动化对属性均为宽松读取，新增属性不影响既有汇总。
-- HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。
+- HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；stop() 立即中止在途快照 POST，停止后零迟到写入；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。
 - projectless 上游边界：本机自有 lean 连接已 opt-in `projectless_workspaces`；代报（relayHosts）实例经官方 `hosts.client(serverId)` 路由，远端连接的能力声明由宿主控制（当前仅 archiveWarnings），远端主机的 projectless 会话对代报仍不可见——属上游边界，不自建第二客户端绕行。
 - 支持 Paseo `>=0.22.0`，server-only，无客户端 UI，不修改宿主程序文件。
 
 ## 版本说明
+
+### Unreleased
+
+- 派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：`G2-RPT-01` 运行期订阅 error 回调引入与建立失败同构的节流计数（首条+每第10，订阅建立/快照成功重置并在此前连续失败时输出 1 条恢复日志），补齐与 POST/fullList/connect 失败日志一致的节流契约；`G2-RPT-02` `fullList()` 分页加代次与窗口增量守卫，分页 await 期间到达的订阅更新（新建/状态更新/删除）在 refill 后按序回放，旧页不再覆盖新更新（stop 清理窗口状态）；`G2-RPT-03` `stopController` 改为实例级，`stop()` 立即 abort 在途快照 POST（`AbortSignal.any` 关联 stop 信号与 15s 超时），停止后零迟到写入、零失败日志、零重试。`tests/reporter.test.mjs` 新增 4 条先红后绿最坏时序回归；REQUIREMENTS REQ-01/06/08 验收与绑定同步。
 
 ### v0.1.17（2026-12-21）
 

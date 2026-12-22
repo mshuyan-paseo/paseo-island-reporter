@@ -87,6 +87,8 @@ export function createReporter(deps: ReporterDeps) {
   let subHealthy = false;
   /** B1-4: consecutive establishment failures of the directory subscription; throttles its log. */
   let subEstablishFailures = 0;
+  /** G2-RPT-01 (dispatch 134-A): consecutive runtime error callbacks of the directory subscription; throttles its log isomorphically to subEstablishFailures. */
+  let subErrorFailures = 0;
   let serverId = "";
   let slug = "";
   let reporterId = "";
@@ -102,7 +104,11 @@ export function createReporter(deps: ReporterDeps) {
   let nextResubAt = 0;
   let resubDelay = 5000;
   let warnedDisabled = false;
-  let stopController: AbortController | null = null;
+  // G2-RPT-03 (dispatch 134-A): instance-level stop signal. stop() aborts it immediately so an
+  // in-flight snapshot POST is cancelled at once (zero late landings after stop). stop() is
+  // terminal per instance (relay-manager creates a fresh instance on restart), so it is never
+  // re-created or reset.
+  const stopController = new AbortController();
   // G2-2 (dispatch 51-B): single-flight guard for directory (re)subscription so a fallback tick
   // landing while a rebuild RPC is in flight never creates a second, leaked subscription.
   let subscribing = false;
@@ -112,6 +118,13 @@ export function createReporter(deps: ReporterDeps) {
   let postFailStreak = 0;
   let listFailStreak = 0;
   let connectFailStreak = 0;
+  // G2-RPT-02 (dispatch 134-A): generation + window-delta guard for fullList pagination. The
+  // newest fullList owns listWindow; applyUpdate deltas arriving during its pagination awaits are
+  // recorded there and replayed (in arrival order) after agents.clear()+refill, so an old page can
+  // never overwrite a newer subscription update. A newer fullList supersedes older in-flight
+  // generations; stop() invalidates them and clears the window.
+  let listGeneration = 0;
+  let listWindow: Map<string, { kind: "upsert"; agent: AgentLike } | { kind: "remove" }> | null = null;
 
   // Single-request atomic alert state machine. The alert token rides inside the snapshot's
   // attributes (ONE HTTPS request), so HA never sees a separate transition event that could
@@ -136,18 +149,32 @@ export function createReporter(deps: ReporterDeps) {
   const base = () => config.haUrl.replace(/\/+$/, "");
   const canReport = () => !stopped && config.enabled && !!base() && !!config.haToken && !!serverId;
 
+  /** G2-RPT-01: a healthy establishment/snapshot resets the runtime-error streak; one recovery log when a consecutive-error streak preceded it. */
+  function resetSubErrorStreak(): void {
+    if (subErrorFailures > 0) {
+      log(`Directory subscription recovered after ${subErrorFailures} error(s)`);
+      subErrorFailures = 0;
+    }
+  }
+
   // G2-8 / R2-G2-04 (dispatch 65-B, C2): redact-then-cap detail and the first+every-10th throttle
   // now live in the shared log-hygiene module so relay-manager and the entry use the same contract.
 
   async function postJson(path: string, body: unknown): Promise<boolean> {
+    // G2-RPT-03: once stopped, never start a new write.
+    if (stopController.signal.aborted) return false;
     const url = base() + path;
     try {
       const res = await fetchImpl(url, {
         method: "POST",
         headers: { Authorization: `Bearer ${config.haToken}`, "Content-Type": "application/json" },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15_000),
+        // G2-RPT-03: tie the request to the instance stop signal so stop() aborts an in-flight
+        // POST immediately (zero late landings), alongside the 15s per-request timeout.
+        signal: AbortSignal.any([stopController.signal, AbortSignal.timeout(15_000)]),
       });
+      // G2-RPT-03: a request settling after stop is never acknowledged as a success.
+      if (stopController.signal.aborted) return false;
       if (!res.ok) {
         postFailStreak += 1;
         if (shouldLogFailure(postFailStreak)) log(`HA POST ${path} -> HTTP ${res.status} (x${postFailStreak})`);
@@ -157,6 +184,8 @@ export function createReporter(deps: ReporterDeps) {
       postFailStreak = 0;
       return true;
     } catch (err) {
+      // G2-RPT-03: a stop-aborted request exits silently — no failure log, no streak, no retry.
+      if (stopController.signal.aborted) return false;
       postFailStreak += 1;
       if (shouldLogFailure(postFailStreak)) log(`HA POST ${path} failed (x${postFailStreak}): ${cappedDetail(err)}`);
       return false;
@@ -276,12 +305,15 @@ export function createReporter(deps: ReporterDeps) {
 
   async function fullList(): Promise<void> {
     if (!daemon || stopped) return;
+    const generation = ++listGeneration;
+    const deltas = new Map<string, { kind: "upsert"; agent: AgentLike } | { kind: "remove" }>();
+    listWindow = deltas;
     try {
       const collected = new Map<string, AgentLike>();
       const seen = new Set<string>();
       let cursor: string | undefined;
       for (let page = 0; page < MAX_PAGES; page += 1) {
-        if (stopped) return;
+        if (stopped || generation !== listGeneration) return;
         if (cursor !== undefined) seen.add(cursor);
         const result = await daemon.api.agents.list({
           page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
@@ -295,9 +327,15 @@ export function createReporter(deps: ReporterDeps) {
         if (!result.pageInfo.hasMore || !next || seen.has(next)) break;
         cursor = next;
       }
-      if (stopped) return;
+      if (stopped || generation !== listGeneration) return;
       agents.clear();
       for (const [id, agent] of collected) agents.set(id, agent);
+      // G2-RPT-02: replay the deltas that arrived during this fullList's pagination window, in
+      // arrival order, so the (possibly stale) pages never overwrite a newer subscription update.
+      for (const [id, delta] of deltas) {
+        if (delta.kind === "upsert") agents.set(id, delta.agent);
+        else agents.delete(id);
+      }
       if (listFailStreak > 0) {
         log(`Full list recovered after ${listFailStreak} failure(s)`);
         listFailStreak = 0;
@@ -306,9 +344,13 @@ export function createReporter(deps: ReporterDeps) {
       recompute();
     } catch (err) {
       // A transient RPC error must not become an uncaught rejection or block the heartbeat /
-      // subscription rebuild; redacted + capped + throttled (G2-8).
+      // subscription rebuild; redacted + capped + throttled (G2-8). A superseded or stopped run
+      // stays silent (G2-RPT-02).
+      if (stopped || generation !== listGeneration) return;
       listFailStreak += 1;
       if (shouldLogFailure(listFailStreak)) log(`Full list failed (x${listFailStreak}): ${cappedDetail(err)}`);
+    } finally {
+      if (listWindow === deltas) listWindow = null;
     }
   }
 
@@ -318,8 +360,13 @@ export function createReporter(deps: ReporterDeps) {
     if (!payload) return;
     if (payload.kind === "upsert" && payload.agent && typeof payload.agent.id === "string") {
       agents.set(payload.agent.id, payload.agent);
+      // G2-RPT-02: record the delta for any in-flight fullList pagination window so its refill
+      // replays this newer value instead of overwriting it with a stale page.
+      listWindow?.set(payload.agent.id, { kind: "upsert", agent: payload.agent });
       recompute();
     } else if (payload.kind === "remove" && typeof payload.agentId === "string") {
+      // Record even when the agent is not currently known: a stale page must not resurrect it.
+      listWindow?.set(payload.agentId, { kind: "remove" });
       if (agents.delete(payload.agentId)) recompute();
     }
   }
@@ -352,6 +399,7 @@ export function createReporter(deps: ReporterDeps) {
         snapshot: () => {
           subHealthy = true;
           resubDelay = 5000;
+          resetSubErrorStreak(); // G2-RPT-01: healthy snapshot data resets the runtime-error streak
           // G1-RPT-01: do NOT flip firstListSucceeded here — this callback discards the payload
           // and only triggers an async fullList(); only fullList() may open the gate after real
           // entries land in `agents`.
@@ -367,11 +415,17 @@ export function createReporter(deps: ReporterDeps) {
           void lost?.release().catch(() => {});
           nextResubAt = now() + resubDelay;
           resubDelay = Math.min(resubDelay * 2, 30_000);
-          log("Directory subscription failed; falling back to periodic list");
+          // G2-RPT-01 (dispatch 134-A): throttle the runtime error log exactly like establishment
+          // failures (first + every 10th); a healthy establishment/snapshot resets the streak.
+          subErrorFailures += 1;
+          if (shouldLogFailure(subErrorFailures)) {
+            log(`Directory subscription failed (x${subErrorFailures}); falling back to periodic list`);
+          }
         },
       });
       subHealthy = true;
       subEstablishFailures = 0;
+      resetSubErrorStreak(); // G2-RPT-01: a successful (re)establishment resets the runtime-error streak
     } catch (err) {
       subHealthy = false;
       // B1-4 (dispatch 44-Y): establishment failures must not be silent. Log a redacted,
@@ -434,10 +488,8 @@ export function createReporter(deps: ReporterDeps) {
   async function attemptConnect(): Promise<void> {
     if (stopped) return;
     await ensureServerId();
-    const controller = new AbortController();
-    stopController = controller;
     try {
-      daemon = await connect(controller.signal);
+      daemon = await connect(stopController.signal);
       connectFailStreak = 0;
     } catch (err) {
       connectFailStreak += 1;
@@ -508,7 +560,9 @@ export function createReporter(deps: ReporterDeps) {
     observerCleanup = null;
     void subscription?.release().catch(() => {});
     subscription = null;
-    stopController?.abort();
+    stopController.abort(); // G2-RPT-03: aborts any in-flight snapshot POST immediately
+    listGeneration += 1; // G2-RPT-02: invalidate any in-flight pagination and clear its window
+    listWindow = null;
     void daemon?.close().catch(() => {});
     daemon = null;
     agents.clear();
