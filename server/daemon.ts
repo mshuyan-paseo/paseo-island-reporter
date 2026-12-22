@@ -4,6 +4,7 @@ import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
 import { createHostTransportFactory, createLeanHostClient } from "@getpaseo/client/node/lean";
 import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemon-client-websocket-transport";
 import type { DaemonTransportFactory, WebSocketLike } from "@getpaseo/client/internal/daemon-client-transport-types";
+import { createSdkLogger } from "./log-hygiene.ts";
 import {
   assertResolutionReady,
   resolveLocalDaemonCandidates,
@@ -198,6 +199,9 @@ export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaem
     clientType: "cli",
     connectTimeoutMs: 8000,
     reconnect: { enabled: true },
+    // RPT03（派单 144-A）：自有 lean client 注入统一脱敏/节流适配器，SDK 默认 console logger
+    // 会绕过 cappedDetail/失败节流把带栈原始 Error 直写宿主 stderr 环；所有 SDK 级别都经此出口。
+    logger: createSdkLogger(),
     // G1-09 (dispatch 100-B): opt into projectless workspaces on the reporter's OWN lean
     // connection so future projectless main sessions enter the snapshot/count/alert surface.
     // Public capability path: the lean hello merges {...DEFAULT_CLIENT_CAPABILITIES,

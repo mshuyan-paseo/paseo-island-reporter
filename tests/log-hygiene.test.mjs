@@ -8,7 +8,9 @@ import test from 'node:test';
 import { cappedDetail, errorDetail, redactSensitive, shouldLogFailure } from '../server/log-hygiene.ts';
 import { redactAndCapLog } from '../server/local-daemon-connection.ts';
 
-const longError = (n) => new Error('x'.repeat(n));
+// 派单 144-A：共享模块按设计把 >=32 位的连续字母数字秘密样式串遮成 [REDACTED]；截断边界测试
+// 需要的是“足够长的普通诊断文本”，不能用单字符长串冒充（那会被更强凭据规则先遮短）。
+const longError = (n) => new Error('failure detail '.repeat(Math.ceil(n / 15)).slice(0, n));
 
 test('O2: cappedDetail counts the truncation marker within the cap (G1-14 parity)', () => {
   const detail = cappedDetail(longError(500));
