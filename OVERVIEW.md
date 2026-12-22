@@ -29,14 +29,19 @@
 - 只上报主会话；本机与跨主机子会话绝不独立计数（代报实例同样按目标主机的会话字段判定，并通过 `resolveLocalParentId` 传入 `serverId || undefined` 仅聚合目标主机自身的活跃/待确认后代子会话，避免跨主机 ID 冲突误拉起）。快照 attributes 携带 `reporter`（写入方主机的 serverId），用于核验同一传感器只有一个写入方；HA 侧模板与自动化对属性均为宽松读取，新增属性不影响既有汇总。
 - HTTP 失败仅记录不含令牌的日志；快照按 3s/8s/15s 快速退避重试（始终重算最新快照并携带当前 alert_token），超过后交由下一次变化或 60 秒心跳自然重发，不做无限重试；stop() 立即中止在途快照 POST，停止后零迟到写入；告警令牌随快照单次原子送达，重试期间会话已查看/恢复则自动回退已确认令牌防误震；启动连接失败按 2s/5s/10s/30s 有界退避重连，fullList 异常仅记日志、不阻断心跳与订阅重建。
 - projectless 上游边界：本机自有 lean 连接已 opt-in `projectless_workspaces`；代报（relayHosts）实例经官方 `hosts.client(serverId)` 路由，远端连接的能力声明由宿主控制（当前仅 archiveWarnings），远端主机的 projectless 会话对代报仍不可见——属上游边界，不自建第二客户端绕行。
-- 支持 Paseo `>=0.22.0`，server-only，无客户端 UI，不修改宿主程序文件。
+- 支持 Paseo `>=0.22.2`（舰队统一底线，派单 137-D 抬升），server-only，无客户端 UI，不修改宿主程序文件。
 
 ## 版本说明
 
 ### Unreleased
 
+- 派单 137-D（R46 集中根治，仅推 dev 不发版、不改版本号、不打 tag）：
+  - `O1`（先红后绿）：`server/relay-manager.ts` 补齐本机 `server-id` 迟现时的**周期重读**，与本机上报的 G2-9 回退 tick 对称（`FALLBACK_TICK_MS` 45s；身份缺失期间 arm、拿到即 clear、`stop()` 必清）。此前 reconcile 只在 `start()` 与设置变更时触发，`server-id` 迟现且无设置变更会让代报（relayHosts）永久聋。「Relay idle」提示改为每轮空闲只记一次，避免周期 tick 造成约 80 行/小时的同构刷屏。新增 5 条用例（迟现恢复、迟现仍跳过本机单写者、持续缺失不刷屏、`stop()` 零定时器泄漏、启动即在位不 arm）。
+  - `O2`（先红后绿）：`server/log-hygiene.ts` `cappedDetail` 的截断标记改为**计入 `cap` 上限**，结果严格 `<= cap`（默认 200），对齐共享 `redactAndCapLog` 的 G1-14 capText parity（原 slice-then-append 产出 `cap+1` 字符）；先脱敏后限长顺序不变，`cap <= 0` 返回空串。新增 `tests/log-hygiene.test.mjs` 6 条用例（含边界族与跨界秘密不残留）。
+  - `S3`（叙述纠偏，行为断言零削弱）：G2-RPT-01 旗舰用例标题与注释由「真实抖动」改为「**合成最坏时序**」，并写明真实 SDK `owned.js:159-181` 正常路径在 `subscribe()` 内同步回放缓冲 snapshot（故「重建成功但无数据」正常路径不可达）、真实边界是 `overflow` 分支（:163-172）不同步回放；根治刷屏的因果准确表述为「**失败节流 + 抖动防护**」。
+  - `C1`：`requirements.paseo` `>=0.22.0` → `>=0.22.2`。母版对齐：`sync-gates --apply` 同步门禁脚本与共享 `server/local-daemon-connection.ts`（137-M 的主目录脱敏 + JSON 引号键脱敏升级），运行时无业务改动。
 - 派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：`G2-RPT-01` 运行期订阅 error 回调引入与建立失败同构的节流计数（首条+每第10），补齐与 POST/fullList/connect 失败日志一致的节流契约；`G2-RPT-02` `fullList()` 分页加代次与窗口增量守卫，分页 await 期间到达的订阅更新（新建/状态更新/删除）在 refill 后按序回放，旧页不再覆盖新更新（stop 清理窗口状态）；`G2-RPT-03` `stopController` 改为实例级，`stop()` 立即 abort 在途快照 POST（`AbortSignal.any` 关联 stop 信号与 15s 超时），停止后零迟到写入、零失败日志、零重试。`tests/reporter.test.mjs` 新增先红后绿最坏时序回归；REQUIREMENTS REQ-01/06/08 验收与绑定同步。
-- 派单 134-A 精准返工（仅 `paseo-island-reporter`）：`G2-RPT-01` 重置判据修正——删除 `subscribeDirectory()` 建立成功末尾的 `resetSubErrorStreak()`，改为仅在收到健康 snapshot/update 数据时重置并输出 1 条恢复日志（`snapshot` 回调 + `update` 回调收到有效 `upsert`/`remove`，与 `resubDelay = 5000` 同一健康判据）；仅建立成功不重置，避免真实抖动（error→重建→收到数据前再 error）下每轮误报 `recovered` 造成 2× 刷屏。G2-RPT-01 用例升级为 25 轮真实抖动最坏时序对抗（仅第 1/10/20 共 3 条 error、0 条误报 recovered，健康 snapshot 后恰好 1 条 `recovered after 25 error(s)`）并新增有效 upsert/remove 重置用例；G2-RPT-02/03 逻辑零改动。
+- 派单 134-A 精准返工（仅 `paseo-island-reporter`；因果措辞经派单 137-D S3 纠偏）：`G2-RPT-01` 重置判据修正——删除 `subscribeDirectory()` 建立成功末尾的 `resetSubErrorStreak()`，改为仅在收到健康 snapshot/update 数据时重置并输出 1 条恢复日志（`snapshot` 回调 + `update` 回调收到有效 `upsert`/`remove`，与 `resubDelay = 5000` 同一健康判据）；仅建立成功不重置，使「error→重建→收到数据前再 error」的抖动不会每轮误报 `recovered`。**因果口径（S3）**：真正根治刷屏的是 `ba78d3f` 引入的**失败节流**（首条+每第10）加上数据门控重置构成的**抖动防护**；本次重置判据返工是安全的，但在真实宿主正常路径上**行为中性**——真实 SDK `@getpaseo/client/dist/connection/owned.js:159-181` 正常路径在 `subscribe()` 内同步回放缓冲 snapshot，`ready` 仅在 accept 置 snapshot 后 resolve，故「重建成功但无数据」在正常路径不可达；其真实边界是 `overflow` 分支（:163-172）不同步回放而是 release + 重新 start。G2-RPT-01 用例为 **25 轮合成最坏时序**对抗（替身只记录 observer、不回放 snapshot；仅第 1/10/20 共 3 条 error、0 条误报 recovered，健康 snapshot 后恰好 1 条 `recovered after 25 error(s)`）并新增有效 upsert/remove 重置用例；G2-RPT-02/03 逻辑零改动。
 
 ### v0.1.17（2026-12-21）
 

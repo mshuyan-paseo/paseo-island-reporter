@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-22`
+- 最后更新：`2026-12-22`（派单 137-D：S3 旗舰用例因果措辞纠偏 + O1 代报 server-id 迟现周期重读 + O2 cappedDetail 严格限长含标记 + C1 舰队底线抬升 `>=0.22.2` + 母版门禁对齐）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -113,26 +113,39 @@
 - 验收场景与真实宿主契约：
   1. 先脱敏再限长 200；首条+每第10节流、成功重置+恢复日志；无订阅分支有日志+退避。
   2. relay-manager 的 reconcile/start 失败日志与 index.server 的 start catch 同样收敛到共享 log-hygiene 脱敏限长函数（reconcile 连续失败节流、成功清零），不得裸打 err.message（派单 65-B / R2-G2-04）。
-  3. 运行期订阅 error 回调日志同构节流（派单 134-A G2-RPT-01，含精准返工）：25 轮真实抖动（error→越过 resubDelay 由回退 tick 成功重建但尚未收到数据）仅输出第 1/10/20 共 3 条 error 日志且 0 条误报 recovered；仅在收到健康 snapshot 或有效 upsert/remove update 数据时重置计数并在此前连续失败时输出恰好 1 条恢复日志（仅建立成功不重置，避免真实抖动下每轮误报 recovered 造成 2× 刷屏），再次失败从第 1 条重新输出。
+  3. 运行期订阅 error 回调日志同构节流（派单 134-A G2-RPT-01，含精准返工；派单 137-D S3 因果措辞纠偏）：**25 轮合成最坏时序**（error→越过 resubDelay 由回退 tick 成功重建但尚未收到数据）仅输出第 1/10/20 共 3 条 error 日志且 0 条误报 recovered；仅在收到健康 snapshot 或有效 upsert/remove update 数据时重置计数并在此前连续失败时输出恰好 1 条恢复日志（仅建立成功不重置），再次失败从第 1 条重新输出。**替身忠实度边界（S3）**：真实 SDK `@getpaseo/client/dist/connection/owned.js:159-181` 正常路径在 `subscribe()` 内**同步回放**缓冲 snapshot（`deliver(observer)` 后接 buffered updates），且 `ready` 仅在 accept 置 snapshot 后 resolve，故「重建成功但无数据」在正常路径**不可达**；真实边界是 `overflow` 分支（:163-172）——它不同步回放，而是 release 后重新 start 注册，该分支下才可能出现无数据重建。本仓测试替身的 `subscribe(o)` 只记录 observer、从不回放 snapshot，构造的是**合成最坏时序**，不是正常宿主行为的复现。**因果归因（S3）**：真正根治刷屏的是「失败节流（首条+每第10）+ 数据门控重置构成的抖动防护」；134-A 的重置判据返工安全，但在真实宿主正常路径上行为中性，不是刷屏的根治因（原文「避免真实抖动下每轮误报 recovered 造成 2× 刷屏」属过 claim，已纠偏）。
+  4. **`cappedDetail` 严格限长含截断标记（O2，派单 137-D）**：截断标记计入 `cap` 上限，结果严格 `<= cap`（默认 200），与共享 `server/local-daemon-connection.ts` `redactAndCapLog` 的 G1-14 capText parity 一致；原 slice-then-append 形式产出 `cap+1` 字符。先脱敏后限长的顺序不变，跨界秘密不得残留任何片段；`cap <= 0` 返回空串；`detail.length <= cap` 时原文不截断。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/g2-behavior.test.mjs` :: `G2-8 HA POST failure logs throttled and recovery logged`
   - `tests/g2-behavior.test.mjs` :: `G2-7 no-subscription branch logs and backs off`
   - `tests/fix65b.test.mjs` :: `R2-G2-04 relay reconcile/start failure logs are redacted and capped (C2)`
   - `tests/g2-behavior.test.mjs` :: `G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next failure logs immediately as x1`
-  - `tests/reporter.test.mjs` :: `G2-RPT-01: 25 real flapping cycles (error -> rebuild without data) log only #1/#10/#20 with zero false recovery; healthy snapshot then logs one recovery`
+  - `tests/reporter.test.mjs` :: `G2-RPT-01: 25 synthetic worst-case flapping cycles (error -> rebuild without data) log only #1/#10/#20 with zero false recovery; healthy snapshot then logs one recovery`
   - `tests/reporter.test.mjs` :: `G2-RPT-01: snapshot success resets the runtime error streak with one recovery log`
   - `tests/reporter.test.mjs` :: `G2-RPT-01: valid upsert/remove update events reset the error streak with one recovery log`
+  - `tests/log-hygiene.test.mjs` :: `O2: cappedDetail counts the truncation marker within the cap (G1-14 parity)`
+  - `tests/log-hygiene.test.mjs` :: `O2: cappedDetail honours every custom cap strictly (boundary family)`
+  - `tests/log-hygiene.test.mjs` :: `O2: cappedDetail leaves a detail at or below the cap untouched`
+  - `tests/log-hygiene.test.mjs` :: `O2: redaction still runs before capping, so no partial secret survives the boundary`
+  - `tests/log-hygiene.test.mjs` :: `O2: cappedDetail and the shared redactAndCapLog agree on the strict cap contract`
+  - `tests/log-hygiene.test.mjs` :: `O2 anchor: redactSensitive still redacts bearer/pairs/userinfo/query and shouldLogFailure throttles`
 
 ### REQ-09：server-id 迟现自动重读
 - 状态：`active`
 - 来源：用户原始指令（派单 51-B / G2-9，2026-12-20）。
-- 原始需求：启动时 server-id 缺失而后出现时，上报应自动恢复而非永久聋。
+- 原始需求：启动时 server-id 缺失而后出现时，上报应自动恢复而非永久聋；**本机上报与代报（relayHosts）同等适用**（派单 137-D O1 补齐代报侧对称性）。
 - 验收场景与真实宿主契约：
   1. attemptConnect/回退 tick 在 serverId 空时重读，识别后开始正常上报。
+  2. **代报侧周期重读（O1，派单 137-D）**：`relay-manager` 原本只在 reconcile 且 `localServerId` 为空时读一次，而 reconcile 仅由 `start()` 与设置变更触发；server-id 迟现且无任何设置变更时代报永久聋。现与本机 G2-9 回退 tick 对称：身份缺失期间按 `FALLBACK_TICK_MS`（45s）周期重读，拿到身份即自动 reconcile 启动代报实例并清除定时器；`stop()` 必须清除该定时器（零泄漏、停止后零重读零写入）。身份缺失期间「Relay idle」提示每轮空闲只记一次（不按 tick 刷屏）；迟现身份仍遵守单写者规则跳过本机条目；启动即在位时不启用多余定时器。
 - 验证级别：`auto`
 - 自动化验证：
   - `tests/g2-behavior.test.mjs` :: `G2-9 late server-id is re-read and reporting starts`
+  - `tests/relay.test.mjs` :: `O1: a late local server-id is re-read periodically and un-deafens relay reporting`
+  - `tests/relay.test.mjs` :: `O1: the late identity still never relays the local host (single writer per sensor)`
+  - `tests/relay.test.mjs` :: `O1: a persistently absent server-id keeps re-reading without instances or log spam`
+  - `tests/relay.test.mjs` :: `O1: stop() clears the periodic re-read and never reconciles afterwards`
+  - `tests/relay.test.mjs` :: `O1: an identity present at boot arms no extra re-read timer`
 
 ### REQ-10：主会话活跃子会话状态聚合与陈旧完成态抑制
 - 状态：`active`
@@ -167,6 +180,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 137-D，基线 dev `594300b` / v0.1.17，仅推 dev 不发版、不改版本号、不打 tag）：① **S3 因果措辞纠偏（叙述层，行为断言零削弱）**——`tests/reporter.test.mjs` G2-RPT-01 旗舰用例标题由「25 real flapping cycles」改为「25 synthetic worst-case flapping cycles」，并补注真实 SDK `owned.js:159-181` 正常路径 `subscribe()` 同步回放 snapshot（故「重建成功但无数据」正常路径不可达）与 `overflow` 分支（:163-172）不同步回放的真实边界，明确本仓替身只记录 observer、构造的是合成最坏时序；REQ-08 验收 3 与 OVERVIEW 同步把根治刷屏的因果准确表述为「失败节流 + 抖动防护」，并标注 134-A 重置判据返工在真实宿主正常路径行为中性、非刷屏根治因。② **O1 代报 server-id 迟现周期重读（先红后绿）**——`server/relay-manager.ts` 补齐与本机 G2-9 回退 tick 对称的周期重读（`FALLBACK_TICK_MS` 45s，身份缺失期间 arm、拿到即 clear、`stop()` 必清），根治「迟现 + 无设置变更 → 代报永久聋」；「Relay idle」提示改为每轮空闲只记一次，避免新周期 tick 造成 ~80 行/小时刷屏。新增 5 条用例（迟现恢复、迟现仍跳过本机、持续缺失不刷屏、stop 清理零泄漏、启动即在位不 arm）。③ **O2 `cappedDetail` 严格限长含标记（先红后绿）**——`server/log-hygiene.ts` 截断标记计入 `cap`，结果严格 `<= cap`（默认 200），对齐共享 `redactAndCapLog` 的 G1-14 capText parity；先脱敏后限长顺序不变，`cap <= 0` 返回空串。新增 `tests/log-hygiene.test.mjs` 6 条用例（默认 cap、边界族、恰好/低于 cap 不截断、跨界秘密不残留、与共享函数 parity、既有脱敏与节流锚）。先红后绿：旧代码 9 红（O2 5 + O1 4）/11 绿 → 修后 targeted 20/20 全绿。④ **C1 底线抬升**——`paseo-plugin.json` `requirements.paseo` `>=0.22.0` → `>=0.22.2`（手改，`sync-gates --apply` 不写清单），OVERVIEW 现时态底线同步。⑤ **母版对齐**——`sync-gates --apply` 同步 5 个门禁脚本 + release/release-selftest + 共享 `server/local-daemon-connection.ts`（137-M 的 S9 主目录脱敏与 JSON 引号键脱敏升级）+ `package.json paseoGates.sanitizers`。REQ-08 新增验收 4 并补绑 6 条，REQ-09 原始需求扩至代报侧、新增验收 2 并补绑 5 条。证据见 `artifacts/self-check-133/fix-137d/`（不入 Git）。
 - `2026-12-22`：派单 134-A 精准返工（仅 `paseo-island-reporter`，仅推 dev 不发版）：根治 `G2-RPT-01` 重置判据缺陷——删除 `subscribeDirectory()` 建立成功末尾的 `resetSubErrorStreak()`，改为仅在订阅实际收到健康目录数据时重置（`snapshot` 回调已有 + `update` 回调收到有效 `upsert`/`remove` 时同步重置，与 `resubDelay = 5000` 同一健康判据）。原实现在真实抖动（error→重建成功→收到数据前再 error）下每轮误报 1 条 `recovered` 并归零，使日志从每轮 1 条放大为 2 条（2× 刷屏）。`tests/reporter.test.mjs` 将 G2-RPT-01 升级为 25 轮真实抖动最坏时序对抗（断言仅第 1/10/20 共 3 条 error、0 条误报 recovered，健康 snapshot 后恰好 1 条 `recovered after 25 error(s)`，再 error 才回 x1）并新增有效 upsert/remove 重置用例。先红后绿：ba78d3f 上 151 用例 148 绿 3 红（恰为 3 条 G2-RPT-01），修复后 151/151 全绿；G2-RPT-02/03 逻辑零改动。REQ-08 场景 3 与绑定、OVERVIEW Unreleased 措辞同步。红基线追加留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`。
 - `2026-12-22`：派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：先红后绿修复 `G2-RPT-01`（运行期订阅 error 回调引入与 `subEstablishFailures` 同构的 `subErrorFailures` 节流计数，首条+每第10；重置判据见同日精准返工条目——仅健康 snapshot/update 数据重置）、`G2-RPT-02`（`fullList()` 分页加代次与窗口增量记录，分页 await 期间 applyUpdate 变更记于窗口 map，refill 后按序回放覆盖，stop 清理窗口状态）、`G2-RPT-03`（实例级 `stopController`，`stop()` 立即 abort 在途 POST，`postJson` 经 `AbortSignal.any` 关联 stop 信号+15s 超时，stop 中止静默退出：不打日志/不排重试/不更新失败计数）。REQ-01/06/08 验收场景与绑定同步；`tests/reporter.test.mjs` 新增最坏时序回归。红基线留证 `artifacts/self-check-133/fix-134a-rpt-cho/red-baseline.log`（150 用例 146 绿 4 红，恰为新增用例）。OVERVIEW.md 版本说明顶部新增 Unreleased。
 - `2026-12-21`：派单 123-R42（主会话活跃子会话状态聚合与陈旧完成态抑制，仅推 dev 不发版）：新增 REQ-10 与 `tests/r42-child-rollup.test.mjs`（10 条用例先红后绿）；`server/filter.ts` 新增 `resolveLocalParentId`（跨主机 `paseo.parent-server-id` 隔离），`server/classify.ts` 导出 `waitingCount` 并为 `classifyState` 增可选上下文参数维持严格 5 级优先级，`server/transitions.ts` 新增多层后代聚合（带环保护、排除 `closed`/`archived`/`background`/`error`/普通 `idle`）与 `suppressedFinishedAt` 陈旧完成态抑制，`server/reporter.ts` 传入 `serverId || undefined`。红基线留证 `artifacts/self-check-0222/fix-123-r42/red-baseline.log`。

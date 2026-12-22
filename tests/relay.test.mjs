@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseRelayHosts } from '../server/relay.ts';
 import { createRelayManager } from '../server/relay-manager.ts';
-import { createReporter, HEARTBEAT_MS } from '../server/reporter.ts';
+import { createReporter, FALLBACK_TICK_MS, HEARTBEAT_MS } from '../server/reporter.ts';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const settle = async (n = 8) => { for (let i = 0; i < n; i += 1) await tick(); };
@@ -271,4 +271,111 @@ test('integration: label change restarts the instance and posts the new label', 
   assert.equal(last.body.attributes.reporter, 'srv_WRITER');
   assert.deepEqual(h.manager.list(), ['srv_TARGET']);
   h.manager.stop();
+});
+
+// --- O1 (dispatch 137-D, audit-136-z1 §O1): late local server-id periodic re-read ---------------
+// reconcile() read the local server-id only when it was still empty, and only start() / a settings
+// change ever triggered a reconcile. A server-id that appeared later WITHOUT any settings change
+// therefore left relay reporting permanently deaf. The local reporter already re-reads on its
+// G2-9 fallback tick (reporter.ts ensureServerId); the relay manager must be symmetric.
+
+function lateServerIdHarness({ relayHosts = 'srv_A=alpha,srv_LOCAL=me', initial = '' } = {}) {
+  const events = [];
+  const logs = [];
+  const timers = fakeTimers();
+  let serverId = initial;
+  let reads = 0;
+  const settings = fakeSettings({ ...baseValues, relayHosts });
+  const manager = createRelayManager({
+    settings,
+    log: (m) => logs.push(m),
+    timers,
+    createReporterImpl: fakeReporterFactory(events),
+    connectRouted: async () => fakeDaemon([]),
+    readLocalServerIdImpl: async () => { reads += 1; return serverId; },
+  });
+  return {
+    manager, settings, timers, events, logs,
+    reads: () => reads,
+    appear(id) { serverId = id; },
+    idleLogs: () => logs.filter((m) => m.includes('Relay idle: local serverId unavailable')),
+    retryArmed: () => timers.pendingIntervals().includes(FALLBACK_TICK_MS),
+  };
+}
+
+test('O1: a late local server-id is re-read periodically and un-deafens relay reporting', async () => {
+  const h = lateServerIdHarness();
+  h.manager.start();
+  await settle();
+  assert.deepEqual(h.manager.list(), [], 'no relay instance while the local serverId is unknown');
+  assert.equal(h.idleLogs().length, 1);
+  assert.ok(h.retryArmed(), 'a periodic re-read must be armed while the server-id is absent');
+  const readsAfterBoot = h.reads();
+
+  // The server-id appears later. NO settings change happens — only the periodic tick.
+  h.appear('srv_LOCAL');
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await settle();
+  assert.ok(h.reads() > readsAfterBoot, 'the tick re-reads the local server-id');
+  assert.deepEqual(h.manager.list(), ['srv_A'], 'the late identity un-deafens relay reporting');
+  assert.deepEqual(h.events, ['start:srv_A:srv_LOCAL'], 'the writer is the local machine, not the relayed host');
+  assert.ok(!h.retryArmed(), 'the re-read timer is cleared once the identity is known');
+  h.manager.stop();
+});
+
+test('O1: the late identity still never relays the local host (single writer per sensor)', async () => {
+  const h = lateServerIdHarness({ relayHosts: 'srv_LOCAL=me' });
+  h.manager.start();
+  await settle();
+  h.appear('srv_LOCAL');
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await settle();
+  assert.deepEqual(h.manager.list(), [], 'the local host is skipped even after a late re-read');
+  assert.deepEqual(h.events, []);
+  assert.ok(h.logs.some((m) => m.includes('Relay skip: srv_LOCAL')));
+  h.manager.stop();
+});
+
+test('O1: a persistently absent server-id keeps re-reading without instances or log spam', async () => {
+  const h = lateServerIdHarness();
+  h.manager.start();
+  await settle();
+  const readsAfterBoot = h.reads();
+  for (let i = 0; i < 5; i += 1) {
+    h.timers.fireInterval(FALLBACK_TICK_MS);
+    await settle();
+  }
+  assert.ok(h.reads() >= readsAfterBoot + 5, 'every tick re-reads the server-id');
+  assert.deepEqual(h.manager.list(), [], 'still no instance without an identity');
+  assert.deepEqual(h.events, []);
+  assert.ok(h.retryArmed(), 'the re-read stays armed while the identity is absent');
+  assert.equal(h.idleLogs().length, 1, 'the idle notice is logged once per episode, not once per tick');
+  h.manager.stop();
+});
+
+test('O1: stop() clears the periodic re-read and never reconciles afterwards', async () => {
+  const h = lateServerIdHarness();
+  h.manager.start();
+  await settle();
+  assert.ok(h.retryArmed());
+  h.manager.stop();
+  assert.ok(!h.retryArmed(), 'stop() must clear the re-read interval (no leaked timer)');
+  assert.deepEqual(h.timers.pendingIntervals(), [], 'no interval survives stop()');
+  const readsAtStop = h.reads();
+  h.appear('srv_LOCAL');
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await settle();
+  assert.equal(h.reads(), readsAtStop, 'no re-read after stop');
+  assert.deepEqual(h.manager.list(), []);
+  assert.deepEqual(h.events, []);
+});
+
+test('O1: an identity present at boot arms no extra re-read timer', async () => {
+  const h = lateServerIdHarness({ initial: 'srv_LOCAL' });
+  h.manager.start();
+  await settle();
+  assert.deepEqual(h.manager.list(), ['srv_A']);
+  assert.ok(!h.retryArmed(), 'no periodic re-read is needed once the identity is known');
+  h.manager.stop();
+  assert.deepEqual(h.timers.pendingIntervals(), []);
 });

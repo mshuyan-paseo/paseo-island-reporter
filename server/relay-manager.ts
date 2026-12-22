@@ -2,10 +2,16 @@ import type { PluginSettings } from "@getpaseo/plugin/server";
 import { reporterSettings } from "../shared/settings.ts";
 import type { LocalDaemon } from "./daemon.ts";
 import { connectRoutedDaemon, parseRelayHosts, type RelayHost } from "./relay.ts";
-import { createReporter, readLocalServerId } from "./reporter.ts";
+import { createReporter, FALLBACK_TICK_MS, readLocalServerId } from "./reporter.ts";
 import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
 
 type ReporterSettings = PluginSettings<typeof reporterSettings.schema>;
+
+/** Only the periodic server-id re-read needs a timer; injectable for deterministic tests. */
+type RelayTimers = {
+  setInterval: (fn: () => void, ms: number) => unknown;
+  clearInterval: (handle: unknown) => void;
+};
 
 export interface RelayManagerDeps {
   settings: ReporterSettings;
@@ -14,6 +20,7 @@ export interface RelayManagerDeps {
   connectRouted?: (serverId: string, signal: AbortSignal) => Promise<LocalDaemon>;
   createReporterImpl?: typeof createReporter;
   readLocalServerIdImpl?: () => Promise<string>;
+  timers?: RelayTimers;
 }
 
 interface RelayInstance {
@@ -32,12 +39,20 @@ interface RelayInstance {
  *   reporter's stop path issues no POST, so disabling/unloading never overwrites
  *   another writer's sensor state.
  * Reconciles are serialized so rapid settings changes cannot interleave.
+ * A local server-id that was absent at boot is re-read on a periodic tick (O1,
+ * symmetric with the local reporter's G2-9 fallback tick), so a late identity
+ * un-deafens relay reporting even when no settings change ever arrives; the tick
+ * is cleared as soon as the identity is known and on stop().
  */
 export function createRelayManager(deps: RelayManagerDeps) {
   const { settings, log } = deps;
   const connectRouted = deps.connectRouted ?? connectRoutedDaemon;
   const createReporterImpl = deps.createReporterImpl ?? createReporter;
   const readLocal = deps.readLocalServerIdImpl ?? readLocalServerId;
+  const timers = deps.timers ?? {
+    setInterval: (fn, ms) => setInterval(fn, ms),
+    clearInterval: (h) => clearInterval(h as ReturnType<typeof setInterval>),
+  };
   const instances = new Map<string, RelayInstance>();
   let stopped = false;
   let localServerId = "";
@@ -45,6 +60,27 @@ export function createRelayManager(deps: RelayManagerDeps) {
   // R2-G2-04 (dispatch 65-B, C2): consecutive reconcile failures throttle their log (first + every
   // 10th); a successful reconcile resets the streak.
   let reconcileFailStreak = 0;
+  // O1 (dispatch 137-D): periodic re-read of a local server-id that was absent at boot, symmetric
+  // with the local reporter's G2-9 fallback tick (reporter.ts ensureServerId). Without it a late
+  // server-id plus no settings change left relay reporting permanently deaf.
+  let serverIdRetryTimer: unknown = null;
+  // The idle notice is logged once per idle episode, not once per re-read tick (a 45s tick would
+  // otherwise emit ~80 homogeneous lines/hour and evict the daemon's diagnostic buffer).
+  let serverIdIdleLogged = false;
+
+  function clearServerIdRetry(): void {
+    if (serverIdRetryTimer !== null) timers.clearInterval(serverIdRetryTimer);
+    serverIdRetryTimer = null;
+  }
+
+  function armServerIdRetry(): void {
+    if (stopped || localServerId || serverIdRetryTimer !== null) return;
+    serverIdRetryTimer = timers.setInterval(() => {
+      if (stopped) return;
+      // Serialized like every other reconcile; the read itself happens inside reconcile().
+      enqueue();
+    }, FALLBACK_TICK_MS);
+  }
 
   // Relay instances share the local settings document (enabled/haUrl/haToken gate
   // them exactly like the local instance); only hostLabel is overridden with the
@@ -65,6 +101,13 @@ export function createRelayManager(deps: RelayManagerDeps) {
     if (stopped) return;
     if (!localServerId) localServerId = await readLocal();
     if (stopped) return;
+    // O1: keep re-reading while the identity is absent, and stop polling once it is known.
+    if (localServerId) {
+      clearServerIdRetry();
+      serverIdIdleLogged = false;
+    } else {
+      armServerIdRetry();
+    }
     const state = await settings.read();
     if (stopped) return;
     if (state.status !== "ready") {
@@ -72,7 +115,10 @@ export function createRelayManager(deps: RelayManagerDeps) {
       return;
     }
     if (!localServerId) {
-      log("Relay idle: local serverId unavailable");
+      if (!serverIdIdleLogged) {
+        log("Relay idle: local serverId unavailable");
+        serverIdIdleLogged = true;
+      }
       return;
     }
     const wanted = new Map<string, RelayHost>();
@@ -121,6 +167,7 @@ export function createRelayManager(deps: RelayManagerDeps) {
     start: enqueue,
     stop(): void {
       stopped = true;
+      clearServerIdRetry();
       removeSettingsListener();
       for (const [, instance] of instances) instance.reporter.stop();
       instances.clear();

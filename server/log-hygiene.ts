@@ -39,10 +39,23 @@ export function errorDetail(err: unknown): string {
   return redactSensitive(parts.join(": "));
 }
 
-/** Redact first, then cap to `cap` chars (default 200) so no partial secret survives the boundary. */
+/**
+ * Truncation marker. Counted WITHIN the cap so a capped detail is STRICTLY <= cap characters
+ * (G1-14 capText parity with the shared server/local-daemon-connection.ts redactAndCapLog).
+ */
+const TRUNCATION_MARKER = "…";
+
+/**
+ * Redact first, then cap to STRICTLY <= `cap` chars (default 200) so no partial secret survives the
+ * boundary. O2 (dispatch 137-D): the truncation marker is counted within the cap — the former
+ * slice-then-append form emitted cap+1 characters and diverged from redactAndCapLog's G1-14 parity.
+ */
 export function cappedDetail(err: unknown, cap = 200): string {
   const d = errorDetail(err);
-  return d.length > cap ? `${d.slice(0, cap)}…` : d;
+  if (cap <= 0) return "";
+  if (d.length <= cap) return d;
+  const keep = Math.max(0, cap - TRUNCATION_MARKER.length);
+  return `${d.slice(0, keep)}${TRUNCATION_MARKER}`;
 }
 
 /** Consecutive-failure log throttle: first + every 10th; a success resets the streak. */

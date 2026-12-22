@@ -958,7 +958,21 @@ test('subscription establishment failure logs once, throttles by failure count, 
 // "recovered" line every cycle and DOUBLE the log volume. ONE recovery log is emitted when healthy
 // data ends a consecutive-error streak.
 
-test('G2-RPT-01: 25 real flapping cycles (error -> rebuild without data) log only #1/#10/#20 with zero false recovery; healthy snapshot then logs one recovery', async () => {
+// S3 (dispatch 137-D, audit-136-z1 §S3) faithful-labelling correction: the cycles below are a
+// SYNTHETIC worst case, NOT a reproduction of normal host behaviour. The real SDK
+// (@getpaseo/client/dist/connection/owned.js:159-181) replays the buffered snapshot synchronously
+// inside subscribe() on the normal path (`deliver(observer)`, then the buffered updates), and
+// `ready` only resolves after accept stored a snapshot — so a successful (re)establishment normally
+// DOES carry data and "rebuilt but no data" is unreachable on that path. The genuine boundary is the
+// overflow branch (owned.js:163-172): it does NOT replay synchronously, it releases the subscription
+// and restarts the registration, so a rebuild without data IS possible there. This harness's
+// subscription double (`subscribe(o)` above) only records the observer and never replays a snapshot,
+// which is exactly what constructs the synthetic timing exercised here.
+// Causal attribution: what actually stops the log flood is the FAILURE THROTTLE (first + every 10th)
+// plus the data-gated reset acting as jitter protection. The 134-A reset rework is safe and
+// behaviour-neutral on the real host's normal path; it is not the root cure for the flooding.
+
+test('G2-RPT-01: 25 synthetic worst-case flapping cycles (error -> rebuild without data) log only #1/#10/#20 with zero false recovery; healthy snapshot then logs one recovery', async () => {
   const base = Date.parse('2026-12-18T10:00:00Z');
   const h = harness([running('a')]);
   await h.reporter.start();
@@ -966,9 +980,10 @@ test('G2-RPT-01: 25 real flapping cycles (error -> rebuild without data) log onl
   await tick();
   const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
   const recoveryLogs = () => h.logs.filter((m) => m.includes('Directory subscription recovered'));
-  // Worst-case REAL flapping: each round errors, the clock advances past resubDelay, and the
-  // fallback tick successfully re-establishes the subscription — but the new subscription delivers
-  // NO snapshot/update before the next error. Mere re-establishment must not claim recovery.
+  // Worst-case SYNTHETIC flapping (see the S3 note above for the real-host boundary): each round
+  // errors, the clock advances past resubDelay, and the fallback tick successfully re-establishes the
+  // subscription — but the new subscription delivers NO snapshot/update before the next error.
+  // Mere re-establishment must not claim recovery.
   for (let i = 1; i <= 25; i += 1) {
     h.error();
     await tick();
@@ -977,7 +992,7 @@ test('G2-RPT-01: 25 real flapping cycles (error -> rebuild without data) log onl
     await tick();
     await tick();
   }
-  assert.equal(errorLogs().length, 3, 'only errors #1/#10/#20 log across 25 real flapping cycles');
+  assert.equal(errorLogs().length, 3, 'only errors #1/#10/#20 log across 25 synthetic worst-case cycles');
   assert.ok(errorLogs()[0].includes('x1'), 'first line carries count 1');
   assert.ok(errorLogs()[1].includes('x10'), 'tenth line carries count 10');
   assert.ok(errorLogs()[2].includes('x20'), 'twentieth line carries count 20');
