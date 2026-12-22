@@ -149,7 +149,7 @@ export function createReporter(deps: ReporterDeps) {
   const base = () => config.haUrl.replace(/\/+$/, "");
   const canReport = () => !stopped && config.enabled && !!base() && !!config.haToken && !!serverId;
 
-  /** G2-RPT-01: a healthy establishment/snapshot resets the runtime-error streak; one recovery log when a consecutive-error streak preceded it. */
+  /** G2-RPT-01: healthy directory data (snapshot or valid upsert/update) resets the runtime-error streak; one recovery log when a consecutive-error streak preceded it. Mere (re)establishment does NOT reset. */
   function resetSubErrorStreak(): void {
     if (subErrorFailures > 0) {
       log(`Directory subscription recovered after ${subErrorFailures} error(s)`);
@@ -363,10 +363,15 @@ export function createReporter(deps: ReporterDeps) {
       // G2-RPT-02: record the delta for any in-flight fullList pagination window so its refill
       // replays this newer value instead of overwriting it with a stale page.
       listWindow?.set(payload.agent.id, { kind: "upsert", agent: payload.agent });
+      // G2-RPT-01 rework (134-A): a valid upsert is healthy directory data — the same health
+      // criterion as the snapshot callback (resubDelay = 5000). Reset the runtime-error streak.
+      resetSubErrorStreak();
       recompute();
     } else if (payload.kind === "remove" && typeof payload.agentId === "string") {
       // Record even when the agent is not currently known: a stale page must not resurrect it.
       listWindow?.set(payload.agentId, { kind: "remove" });
+      // G2-RPT-01 rework (134-A): a valid remove is healthy directory data too.
+      resetSubErrorStreak();
       if (agents.delete(payload.agentId)) recompute();
     }
   }
@@ -416,7 +421,8 @@ export function createReporter(deps: ReporterDeps) {
           nextResubAt = now() + resubDelay;
           resubDelay = Math.min(resubDelay * 2, 30_000);
           // G2-RPT-01 (dispatch 134-A): throttle the runtime error log exactly like establishment
-          // failures (first + every 10th); a healthy establishment/snapshot resets the streak.
+          // failures (first + every 10th); only healthy snapshot/update data resets the streak
+          // (mere re-establishment does NOT — that would double the log volume under real flapping).
           subErrorFailures += 1;
           if (shouldLogFailure(subErrorFailures)) {
             log(`Directory subscription failed (x${subErrorFailures}); falling back to periodic list`);
@@ -425,7 +431,10 @@ export function createReporter(deps: ReporterDeps) {
       });
       subHealthy = true;
       subEstablishFailures = 0;
-      resetSubErrorStreak(); // G2-RPT-01: a successful (re)establishment resets the runtime-error streak
+      // G2-RPT-01 rework (134-A): do NOT reset the runtime-error streak here. A successful
+      // (re)establishment that delivers no data yet is not recovery; under real flapping
+      // (error -> rebuild -> error before any snapshot/update) resetting here would emit a false
+      // "recovered" line every cycle. The streak resets only on healthy snapshot/update data.
     } catch (err) {
       subHealthy = false;
       // B1-4 (dispatch 44-Y): establishment failures must not be silent. Log a redacted,

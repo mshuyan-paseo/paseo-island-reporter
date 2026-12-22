@@ -35,7 +35,8 @@
 
 ### Unreleased
 
-- 派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：`G2-RPT-01` 运行期订阅 error 回调引入与建立失败同构的节流计数（首条+每第10，订阅建立/快照成功重置并在此前连续失败时输出 1 条恢复日志），补齐与 POST/fullList/connect 失败日志一致的节流契约；`G2-RPT-02` `fullList()` 分页加代次与窗口增量守卫，分页 await 期间到达的订阅更新（新建/状态更新/删除）在 refill 后按序回放，旧页不再覆盖新更新（stop 清理窗口状态）；`G2-RPT-03` `stopController` 改为实例级，`stop()` 立即 abort 在途快照 POST（`AbortSignal.any` 关联 stop 信号与 15s 超时），停止后零迟到写入、零失败日志、零重试。`tests/reporter.test.mjs` 新增 4 条先红后绿最坏时序回归；REQUIREMENTS REQ-01/06/08 验收与绑定同步。
+- 派单 134-A（audit-133-g2 §5 根治，仅推 dev 不发版）：`G2-RPT-01` 运行期订阅 error 回调引入与建立失败同构的节流计数（首条+每第10），补齐与 POST/fullList/connect 失败日志一致的节流契约；`G2-RPT-02` `fullList()` 分页加代次与窗口增量守卫，分页 await 期间到达的订阅更新（新建/状态更新/删除）在 refill 后按序回放，旧页不再覆盖新更新（stop 清理窗口状态）；`G2-RPT-03` `stopController` 改为实例级，`stop()` 立即 abort 在途快照 POST（`AbortSignal.any` 关联 stop 信号与 15s 超时），停止后零迟到写入、零失败日志、零重试。`tests/reporter.test.mjs` 新增先红后绿最坏时序回归；REQUIREMENTS REQ-01/06/08 验收与绑定同步。
+- 派单 134-A 精准返工（仅 `paseo-island-reporter`）：`G2-RPT-01` 重置判据修正——删除 `subscribeDirectory()` 建立成功末尾的 `resetSubErrorStreak()`，改为仅在收到健康 snapshot/update 数据时重置并输出 1 条恢复日志（`snapshot` 回调 + `update` 回调收到有效 `upsert`/`remove`，与 `resubDelay = 5000` 同一健康判据）；仅建立成功不重置，避免真实抖动（error→重建→收到数据前再 error）下每轮误报 `recovered` 造成 2× 刷屏。G2-RPT-01 用例升级为 25 轮真实抖动最坏时序对抗（仅第 1/10/20 共 3 条 error、0 条误报 recovered，健康 snapshot 后恰好 1 条 `recovered after 25 error(s)`）并新增有效 upsert/remove 重置用例；G2-RPT-02/03 逻辑零改动。
 
 ### v0.1.17（2026-12-21）
 

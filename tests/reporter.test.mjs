@@ -951,59 +951,121 @@ test('subscription establishment failure logs once, throttles by failure count, 
 // --- Dispatch 134-A / G2-RPT-01: runtime subscription error log throttle ------------------------
 // The runtime error callback used to log unconditionally on every loss (audit-133-g2 §5: ~80
 // homogeneous lines/hour under sustained flapping evict the daemon's 500-line diagnostic buffer).
-// Contract now mirrors subEstablishFailures: first + every 10th, reset on establishment/snapshot
-// success with ONE recovery log when a consecutive-error streak preceded it.
+// Contract mirrors subEstablishFailures: first + every 10th. Precise rework (134-A): the streak
+// resets ONLY when the subscription actually receives healthy directory data (a snapshot or a
+// valid upsert/remove update) — NOT on mere (re)establishment. Under real flapping
+// (error -> rebuild -> error before any data) resetting on establishment would emit a false
+// "recovered" line every cycle and DOUBLE the log volume. ONE recovery log is emitted when healthy
+// data ends a consecutive-error streak.
 
-test('G2-RPT-01: runtime subscription error logs throttle first+every-10th and reset with one recovery log on re-establish', async () => {
+test('G2-RPT-01: 25 real flapping cycles (error -> rebuild without data) log only #1/#10/#20 with zero false recovery; healthy snapshot then logs one recovery', async () => {
   const base = Date.parse('2026-12-18T10:00:00Z');
   const h = harness([running('a')]);
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
   const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
-  // Worst case: 25 consecutive runtime error callbacks with no successful establishment or
-  // snapshot between them (a flapping transport delivering repeated error frames).
-  for (let i = 1; i <= 25; i += 1) { h.error(); await tick(); }
-  assert.equal(errorLogs().length, 3, 'only errors #1/#10/#20 log among 25 consecutive failures');
+  const recoveryLogs = () => h.logs.filter((m) => m.includes('Directory subscription recovered'));
+  // Worst-case REAL flapping: each round errors, the clock advances past resubDelay, and the
+  // fallback tick successfully re-establishes the subscription — but the new subscription delivers
+  // NO snapshot/update before the next error. Mere re-establishment must not claim recovery.
+  for (let i = 1; i <= 25; i += 1) {
+    h.error();
+    await tick();
+    h.setNow(base + i * 60_000);
+    h.timers.fireInterval(FALLBACK_TICK_MS);
+    await tick();
+    await tick();
+  }
+  assert.equal(errorLogs().length, 3, 'only errors #1/#10/#20 log across 25 real flapping cycles');
   assert.ok(errorLogs()[0].includes('x1'), 'first line carries count 1');
   assert.ok(errorLogs()[1].includes('x10'), 'tenth line carries count 10');
   assert.ok(errorLogs()[2].includes('x20'), 'twentieth line carries count 20');
-  // Recovery: a successful re-establishment resets the streak and logs exactly one recovery line.
-  h.setNow(base + 60_000);
-  h.timers.fireInterval(FALLBACK_TICK_MS);
+  assert.equal(recoveryLogs().length, 0, 're-establishment without healthy data must not emit a false recovery line');
+  // A healthy snapshot finally arrives: exactly ONE recovery line carrying the full 25-error streak.
+  h.snapshot();
   await tick();
   await tick();
-  const recoveryLogs = h.logs.filter((m) => m.includes('Directory subscription recovered'));
-  assert.equal(recoveryLogs.length, 1, 'one recovery log after the consecutive-error streak');
+  assert.equal(recoveryLogs().length, 1, 'healthy snapshot logs exactly one recovery line');
+  assert.ok(recoveryLogs()[0].includes('25'), 'recovery line carries the full 25-error streak');
   assert.equal(errorLogs().length, 3, 'recovery adds no error line');
-  // The next failure logs again as a first failure.
+  // Only now does the next failure restart at x1.
   h.error();
   await tick();
-  assert.equal(errorLogs().length, 4, 'failure after recovery logs again');
+  assert.equal(errorLogs().length, 4, 'failure after real recovery logs again');
   assert.ok(errorLogs()[3].includes('x1'), 'streak restarted at 1');
   h.reporter.stop();
 });
 
 test('G2-RPT-01: snapshot success resets the runtime error streak with one recovery log', async () => {
+  const base = Date.parse('2026-12-18T10:00:00Z');
   const h = harness([running('a')]);
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
   const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
+  const recoveryLogs = () => h.logs.filter((m) => m.includes('Directory subscription recovered'));
   h.error(); h.error(); h.error();
   await tick();
   assert.equal(errorLogs().length, 1, 'three consecutive errors log only the first');
-  // A snapshot frame delivered after the error burst (worst-case late frame) is healthy data:
-  // it resets the streak and logs exactly one recovery line.
+  // Re-establish without data: must NOT reset or claim recovery.
+  h.setNow(base + 60_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick();
+  await tick();
+  assert.equal(recoveryLogs().length, 0, 're-establishment alone is not recovery');
+  // A healthy snapshot frame is real data: it resets the streak and logs exactly one recovery line.
   h.snapshot();
   await tick();
   await tick();
-  const recoveryLogs = h.logs.filter((m) => m.includes('Directory subscription recovered'));
-  assert.equal(recoveryLogs.length, 1, 'snapshot success logs one recovery line');
+  assert.equal(recoveryLogs().length, 1, 'snapshot success logs one recovery line');
+  assert.ok(recoveryLogs()[0].includes('3'), 'recovery carries the 3-error streak');
   h.error();
   await tick();
   assert.equal(errorLogs().length, 2, 'next error logs as first again');
   assert.ok(errorLogs()[1].includes('x1'), 'streak restarted at 1');
+  h.reporter.stop();
+});
+
+test('G2-RPT-01: valid upsert/remove update events reset the error streak with one recovery log', async () => {
+  const base = Date.parse('2026-12-18T10:00:00Z');
+  const h = harness([running('a')]);
+  await h.reporter.start();
+  h.timers.flushTimeouts();
+  await tick();
+  const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
+  const recoveryLogs = () => h.logs.filter((m) => m.includes('Directory subscription recovered'));
+  h.error(); h.error(); h.error();
+  await tick();
+  assert.equal(errorLogs().length, 1, 'three consecutive errors log only the first');
+  // Re-establish without data: no reset, no recovery line.
+  h.setNow(base + 60_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick();
+  await tick();
+  assert.equal(recoveryLogs().length, 0, 're-establishment alone is not recovery');
+  // A valid upsert is healthy directory data: resets the streak with one recovery line.
+  h.upsert(running('b'));
+  await tick();
+  assert.equal(recoveryLogs().length, 1, 'valid upsert logs one recovery line');
+  assert.ok(recoveryLogs()[0].includes('3'), 'recovery carries the 3-error streak');
+  h.error();
+  await tick();
+  assert.equal(errorLogs().length, 2, 'next error logs as first again');
+  assert.ok(errorLogs()[1].includes('x1'), 'streak restarted at 1');
+  h.error();
+  await tick();
+  assert.equal(errorLogs().length, 2, 'second error stays silent');
+  // Re-establish again (still no reset), then a valid remove arrives as healthy data.
+  h.setNow(base + 120_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick();
+  await tick();
+  assert.equal(recoveryLogs().length, 1, 're-establishment still not recovery');
+  h.remove('b');
+  await tick();
+  assert.equal(recoveryLogs().length, 2, 'valid remove logs one recovery line');
+  assert.ok(recoveryLogs()[1].includes('2'), 'recovery carries the 2-error streak');
   h.reporter.stop();
 });
 
