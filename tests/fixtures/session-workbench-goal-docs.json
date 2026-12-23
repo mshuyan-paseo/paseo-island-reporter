@@ -1,0 +1,282 @@
+{
+  "schemaVersion": 1,
+  "producer": "paseo-session-workbench 待发版 GoalEngine（154-B 修复后）",
+  "generatedAt": "2026-12-23T00:00:00.000Z",
+  "scenarios": [
+    {
+      "id": "fresh-draft",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "fresh-draft",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·仅保存草稿",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "origin": "user",
+        "noProgressCount": 0
+      }
+    },
+    {
+      "id": "completed-no-intent-yet",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "completed-no-intent-yet",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·上一回合完成等待续跑",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "u1",
+          "outcome": "completed",
+          "at": 1797984000000
+        }
+      }
+    },
+    {
+      "id": "completed-continuation-pending",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "completed-continuation-pending",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·完成后已发续跑等生效",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": "u1",
+        "maxContinuations": 30,
+        "lastTurn": {
+          "turnId": "u1",
+          "outcome": "completed",
+          "at": 1797984000000
+        },
+        "noProgressCount": 0,
+        "continuationIntent": {
+          "key": "u1",
+          "turnId": "u1",
+          "at": 1797984000000,
+          "sentAt": 1797984000000
+        },
+        "continuedTurnIds": [
+          "u1"
+        ],
+        "origin": "user",
+        "awaitingAutoTurn": true
+      }
+    },
+    {
+      "id": "paused",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "paused",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·用户手动暂停",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "noProgressCount": 0,
+        "origin": "user",
+        "paused": true
+      }
+    },
+    {
+      "id": "stopped-user-canceled",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "stopped-user-canceled",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·手动停止取消",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "canceled",
+          "at": 1797984000000,
+          "cancelReason": "interrupted"
+        },
+        "obstruction": {
+          "reason": "user_stopped",
+          "since": 1797984000000
+        }
+      }
+    },
+    {
+      "id": "blocked-turn-failed",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "blocked-turn-failed",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·普通回合失败受阻",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 1797984000000,
+          "message": "provider returned 500"
+        },
+        "obstruction": {
+          "reason": "turn_failed",
+          "since": 1797984000000,
+          "detail": "provider returned 500"
+        }
+      }
+    },
+    {
+      "id": "blocked-quota-wait",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "blocked-quota-wait",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·额度耗尽受阻",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 1797984000000,
+          "message": "insufficient quota",
+          "code": "insufficient_quota"
+        },
+        "obstruction": {
+          "reason": "quota_wait",
+          "since": 1797984000000,
+          "detail": "insufficient quota"
+        }
+      }
+    },
+    {
+      "id": "interrupted-by-switch-canceled",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "interrupted-by-switch-canceled",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·切号中断暂不落阻碍",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "canceled",
+          "at": 1797984000000,
+          "cancelReason": "interrupted",
+          "interruptedBySwitch": true
+        }
+      }
+    },
+    {
+      "id": "interrupted-by-switch-failed",
+      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "interrupted-by-switch-failed",
+        "active": true,
+        "status": "active",
+        "text": "新版目标·切号中断失败暂不落阻碍",
+        "revision": 1,
+        "createdAt": 1797984000000,
+        "updatedAt": 1797984000000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "maxContinuations": 30,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 1797984000000,
+          "message": "provider crashed",
+          "interruptedBySwitch": true
+        }
+      }
+    }
+  ]
+}

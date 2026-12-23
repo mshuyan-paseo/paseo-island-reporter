@@ -22,27 +22,53 @@ export function waitingCount(agent: AgentLike): number {
 }
 
 /**
- * Dispatch 73-B: defensive pure read of the session-workbench goal. Non-null only for a live
- * (active===true), unarchived (archivedAt==null), unstalled (loop.state!=="stalled") goal.
- * loopState is the loop state when it is one of running/waiting/resuming, else null (missing,
- * empty or unknown values). Malformed/missing metadata never throws and yields null.
+ * Defensive pure read of the session-workbench goal. Non-null only for a live
+ * (active===true), unarchived (archivedAt==null), unstalled goal.
+ *
+ * 派单154-B：滚动升级期同时兼容两代持久化形状（不猜测/不抛错）：
+ * - 旧版 ≤v0.2.1：只认 goal.loop；stalled → 已停(null)；running/waiting/resuming 原样返回；
+ *   缺失/未知 loop 仍按旧口径返回 {loopState:null}。
+ * - 新版目标只写事实字段、不写 loop（读取时可能已被工作台迁移去掉 loop）：
+ *   paused===true、存在 obstruction、或 lastTurn.outcome 为 failed/canceled 且非
+ *   interruptedBySwitch==true → 已停(null)，finished 提醒立即归类 completed；
+ *   lastTurn=completed 且未停止 → 等同旧 waiting（尚无待确认续跑意图）/resuming（意图/切换资格已写），
+ *   保持 running 并吞掉中间 finished；interruptedBySwitch 的中断回合等待切换接力 → resuming。
+ *   新鲜草稿（无 lastTurn/停止事实）保持旧口径 {loopState:null}。
+ * Malformed/missing metadata never throws and yields null.
  */
 export interface ActiveUnstalledGoal {
   loopState: "running" | "waiting" | "resuming" | null;
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
 export function readActiveUnstalledGoal(agent: AgentLike): ActiveUnstalledGoal | null {
   const metadata = agent.metadata;
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
   const goal = metadata["session-workbench-goal"];
-  if (!goal || typeof goal !== "object" || Array.isArray(goal)) return null;
+  if (!isRecord(goal)) return null;
   const g = goal as Record<string, unknown>;
   if (g.active !== true || g.archivedAt != null) return null;
+  // 旧格式规则保持不变：三台主机不会同一时刻升级，旧插件进程仍可能只写 loop。
   const loop = g.loop;
-  if (loop && typeof loop === "object" && !Array.isArray(loop)) {
-    const state = (loop as Record<string, unknown>).state;
+  if (isRecord(loop)) {
+    const state = loop.state;
     if (state === "stalled") return null;
     if (state === "running" || state === "waiting" || state === "resuming") return { loopState: state };
+  }
+  // 新版（派单143-B 起；154-B 起不再写 loop）：停止事实优先于上一回合结果。
+  if (g.paused === true) return null;
+  if (g.obstruction != null) return null;
+  const lastTurn = g.lastTurn;
+  if (isRecord(lastTurn)) {
+    const outcome = lastTurn.outcome;
+    const interruptedBySwitch = lastTurn.interruptedBySwitch === true;
+    if (outcome === "failed" || outcome === "canceled") return interruptedBySwitch ? { loopState: "resuming" } : null;
+    if (outcome === "completed") {
+      const continuationPending = interruptedBySwitch || g.continuationIntent != null || g.switchRelay != null;
+      return { loopState: continuationPending ? "resuming" : "waiting" };
+    }
   }
   return { loopState: null };
 }
@@ -69,9 +95,9 @@ export function classifyState(agent: AgentLike, context?: ClassifyContext): Isla
   if (agent.status === "idle" && waitingCount(agent) > 0) return "running";
   if (context?.hasActiveChild === true) return "running";
   if (agent.status === "idle") {
-    // 73-B 目标模式: any intermediate round end / waiting-for-continuation of a live unstalled
-    // goal stays "running" (never a completed alert); a silent draft (no loop, no attention)
-    // is not active at all. waiting/error above already outrank this suppression.
+    // 73-B 目标模式（154-B 同时支持新版 paused/obstruction/lastTurn 与旧版 loop）：只有活跃未停的
+    // 目标才拦截中间回合完成提醒；已暂停/已停/受阻目标释放 completed；无进展的新鲜草稿不占岛。
+    // waiting/error 优先级始终高于此目标模式抑制。
     const activeGoal = readActiveUnstalledGoal(agent);
     if (activeGoal) {
       if (activeGoal.loopState !== null || (attention && reason === "finished")) return "running";

@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-23`（派单 143-A：RPT01 connect pending 时停止信号提前接 client.close/relay routed 取消并清 SDK 定时器 + RPT02 盲窗补发仅首次 fullList 失败→成功触发一次、稳态成功不重置重试预算；前次 140-B：RPT-R1 首拉盲窗告警令牌立即补发 + RPT-R2 relay 周期日志按故障期去重）
+- 最后更新：`2026-12-23`（派单 154-B：灵动岛同时识别会话工作台新版 paused/obstruction/lastTurn 事实与旧版 loop，已暂停/已停带 finished 提醒立即归类已完成不再永远运行中；夹具由待发版工作台引擎真实写出并加跨仓漂移守卫）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -196,6 +196,27 @@
   - `tests/r42-child-rollup.test.mjs` :: `R42-08: plugin restart first reconcile (booted=false) with stale finished main and running child classifies running and suppresses gap fake-complete`
   - `tests/r42-child-rollup.test.mjs` :: `R42-09: reporter end-to-end passes serverId, isolates cross-host child, keeps local-child main running across view and emits 0 fake completion`
 
+### REQ-11：与会话工作台新旧目标事实的跨插件契约（派单 154-B）
+- 状态：`active`
+- 来源：主控新查出（2026-12-23，派单 154-B）；`session-workbench` 派单143-B 起不再写 `loop`，改存 `paused/obstruction/lastTurn`，reporter `readActiveUnstalledGoal` 只认旧 `loop.state==="stalled"`，导致新版已暂停/已停且带 finished 提醒的目标被一直拦截成“运行中”，不释放 completed 告警。
+- 原始需求：灵动岛必须同时正确理解旧版（≤v0.2.1，只有 `loop`）与新版（待发，无 `loop`）会话工作台目标文档；三台主机滚动升级期新旧共存，互不误判；两仓字段契约由真实工作台引擎产出夹具与测试锁定，防再次漂移。
+- 验收场景与真实宿主契约：
+  1. 旧格式 `loop` 规则保持不变：`stalled`（任一旧原因）＝已停释放 `completed`；`running/waiting/resuming` 原样返回 `{loopState}` 且活跃；缺失/未知 loop 仍返回 `{loopState:null}`。
+  2. 新格式无 loop：`paused===true`、存在（非空）`obstruction`、或 `lastTurn.outcome` 为 `failed/canceled` 且 `interruptedBySwitch!==true`，一律视为已停：`readActiveUnstalledGoal` 返回 `null`，`idle+requiresAttention(finished)` 立即归类 `completed`（0 延迟释放转换），无提醒的 idle 不占活跃。
+  3. 新格式活跃未停：`lastTurn.outcome==="completed"` 等同旧 waiting/resuming——尚无待确认续跑意图返回 `{loopState:"waiting"}`，已写 `continuationIntent`/`switchRelay` 返回 `{loopState:"resuming"}`；`lastTurn` 为 failed/canceled 且 `interruptedBySwitch===true`（切号中断待落定接力）返回 `{loopState:"resuming"}`；两者 `idle+finished` 均保持 `running` 并吞掉中间完成提醒、不产生 transition。新鲜草稿无 `lastTurn`/停止事实仍为 `{loopState:null}`，有 finished 提醒活跃、无提醒不占岛。
+  4. `waiting`/`error` 告警优先级始终高于目标模式抑制，不变。
+  5. 测试样例不得手写猜字段：`tests/fixtures/session-workbench-goal-docs.json` 由 `tests/sw-goal-fixture.mjs` 直接 import 待发版 `session-workbench` 的 `GoalEngine` 并经 `set/onTurnBefore/onTurnAfter/pause` 真实写入 metadata；覆盖新鲜草稿、lastTurn completed（尚无意图/已有续跑意图）、paused、user_stopped canceled、turn_failed、quota_wait、interruptedBySwitch canceled/failed 九种真实输出。
+  6. 防两仓漂移：`tests/session-workbench-goal-contract.test.mjs` 运行期重新调用当前 `session-workbench` 引擎生成同样场景，与已提交夹具 `deepEqual`；任何字段/取值/映射语义变化即红，必须同步更新 reporter 契约，不可只改夹具凑绿。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 跨仓漂移守卫：待发版 session-workbench 引擎当前真实输出与已提交夹具深度相等`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 新文档 paused/obstruction/lastTurn canceled/failed 均按已停释放 finished，不再永远显示运行中`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B lastTurn failed/canceled 且非 interruptedBySwitch 即使阻碍字段暂缺也按已停（由引擎产出文档派生隔离验证）`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 新文档 lastTurn completed 且未停止等同旧 waiting/resuming：保持活跃并吞掉中间 finished 完成提醒`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B interruptedBySwitch=true 的 canceled/failed 不视为已停，切换接力期间仍活跃`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 旧格式 loop 规则保持不变（三台主机滚动升级期同时支持新旧文档）`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 转换追踪：新文档从 running 到 paused/stopped finished 立即完成，completed+接力保持 running`
+
 ## 非目标与显式取舍
 
 - 不单独发 `/api/events/paseo_island_transition`：告警令牌随快照单请求原子送达，避免跨 HA 去抖窗口连推两次。
@@ -205,6 +226,7 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（派单 154-B，基线 dev `e3f6772` / v0.1.17，只改 paseo-island-reporter，先红后绿，仅推 dev 不发版不改版本号）：`server/classify.ts readActiveUnstalledGoal` 在保留旧 `loop` 规则不变的前提下同时识别新版事实：`paused===true`/存在 `obstruction`/lastTurn `failed|canceled` 且非 `interruptedBySwitch` 判已停返回 null，使带 finished 提醒的已暂停/已停目标立即释放 completed；lastTurn completed 且未停按是否已有续跑意图/切换资格映射 waiting/resuming，interruptedBySwitch 中断映射 resuming，继续拦截中间完成提醒；新鲜草稿与无 lastTurn 保持旧降级口径。新增 `tests/sw-goal-fixture.mjs` 直接运行待发版工作台真实 `GoalEngine` 输出九场景文档至 `tests/fixtures/session-workbench-goal-docs.json`；新增 `tests/session-workbench-goal-contract.test.mjs` 7 条（红基线 `fix-154/evidence-b/reporter-goal-red.log`：5 红 2 绿，旧实现 paused/stopped 永远 running、completed 新文档未识别；修复后 `reporter-goal-green1.log` 7/7 绿），运行期重生成夹具对照作跨仓字段漂移守卫；`fix73b`/`classify`/`transitions`+新测试定向 55/55、`npm run typecheck` 通过，完整门禁留 release.mjs。同步 REQ-11 与测试绑定；本仓无 CHANGELOG.md，按既有约定更新 OVERVIEW「Unreleased / 版本说明」及目标模式判定段落。
 - `2026-12-23`（派单 146-A，RPT 小返工，基线 dev `773946f` / v0.1.17，只改 paseo-island-reporter，先红后绿，仅推 dev 不发版）：`server/log-hygiene.ts createSdkLogger` 的节流由“按级别共用连续计数”改为“级别 + 稳定消息键”独立计数（首条 + 每第 10 次）。有 `msg` 取归一后的稳定消息（共享脱敏路径/凭据/邮箱，UUID/时间折叠，不含 Error 正文/完整格式化行）；无 `msg` 只取错误名/错误码，不含 message 中的路径/时间/编号。键表默认上限 64（`maxKeys` 可注入），Map 插入序实现 LRU，每次命中续命、超限淘汰最久未用，淘汰后重现重新从首次计数。修复前红基线 `fix-146/red-baseline-146a.log` 5 例中 KEY1/3/4/5 失败（A 连报 3 次吞掉 B 首次、无键表上限、无 msg 的回退错误码新键被吞），修复后定向 14/14 全绿；同步 REQ-08 验收第 6 条与 5 条测试绑定，未改共享脱敏母版、未运行 sync-gates --apply。
 - `2026-12-23`（派单 143-A，audit-142-z1 §3.4 RPT01 必修/RPT02 建议修复，基线 dev `a40f9ea` / v0.1.17，仅推 dev 不发版）：① RPT01——`server/daemon.ts connectLocalDaemon(signal)` 创建真实 lean client 后、`connect()` 前注册 `abort→client.close()`（已 abort 立即关闭抛 AbortError，成功后保留到连接 close 并移除、幂等）；`server/relay.ts connectRoutedDaemon(serverId,signal)` 在 `hosts.client()` 路由建立阶段接入停止信号：abort 立即 AbortError 拒绝、关闭 origin/local、迟到 routed API dispose，成功后 abort 接 routed.dispose()+local.close()，close 移除监听；`server/reporter.ts attemptConnect` 对 stop 导致的取消安静返回，不记失败日志不排 connectRetryTimer。真实 0.22.2 SDK 回归 `tests/audit-143a-rpt01.test.mjs` 4 例先红 0/4（旧代码 abort/stop 后 connect 与 relay routed 均 still-pending、pre-aborted 也仍挂起）后绿 4/4：回环端点接受即断，本机 abort 后 SDK 定时器集合清空、监听零残留、等待 2.6s 拨号数不增；relay 真实 origin 握手（connectedHosts）后 hosts.route.open.request 无响应，abort 后零残留 timer/零新连接；reporter stop 后 start 收尾且无失败日志噪声。② RPT02——`server/reporter.ts fullList()` 记录 `closedFirstListBlindWindow = !firstListSucceeded` 后再置 true，只有首次失败→成功的成功才允许在未确认令牌且无在途 POST 时 `flushImmediately()`；后续稳态 fullList 成功不再清预算。`tests/audit-143a-rpt02.test.mjs` 3 例先红 2（旧代码每轮 45s tick 立即多 POST、稳态 snapshot 重同步抢占预算）后绿 3/3：告警失败后预算严格 3s→8s→15s 各一次，耗尽后多轮 tick 零 POST/零 timer，再经心跳仅一次兜底；首次盲窗补发正向契约保持。既有 140-B RPT-R1/RPT-R2 断言未改动。
 - `2026-12-22`（派单 140-B，基线 dev `f31c20d` / v0.1.17，仅推 dev 不发版、不改版本号、不打 tag）：① **RPT-R1 首拉盲窗令牌零等待（先红后绿）**——`server/reporter.ts` fullList 成功分支在 recompute 后补「未确认令牌且无在途 POST 即立即 flush」，根治首拉失败盲窗内消费的告警 transition 要等 60s 心跳才送达；单飞守卫保证不丢失/不重复在途快照，prunePendingAlerts 保证已查看/已恢复告警不补发，禁用组合零 POST、启用后送达。② **RPT-R2 relay 周期日志故障期去重（先红后绿）**——`server/relay-manager.ts` "settings not ready" 每故障期一条（恢复重置）、"Relay skip 本机" 每跳过 episode 一条（移除再加可再记），根治 O1 45s tick 双故障态 ~80 行/小时刷屏。新增 `tests/fix140b-rpt.test.mjs` 8 条用例（R1 核心 2 + 防护 4、R2 2）。先红后绿：旧代码 4 红（R1 核心 2 + R2 2）/4 绿 → 修后 targeted 8/8、全量 170/170 全绿。REQ-03 新增验收 4 补绑 6 条、REQ-08 新增验收 5 补绑 2 条；OVERVIEW Unreleased 与「上报」段同步。出口表核对：本仓 server-only 无 RPC/工具/UI 出口，日志错误源为固定文案连接错误/网络错误/HA URL，文件读取 fail-safe，无主目录泄漏面（依据见 fix-140b 报告）。证据见 `artifacts/self-check-133/fix-140b/`（不入 Git）。
