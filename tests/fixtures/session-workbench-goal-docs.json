@@ -1,248 +1,225 @@
 {
-  "schemaVersion": 1,
-  "producer": "paseo-session-workbench 待发版 GoalEngine（154-B 修复后）",
-  "generatedAt": "2026-12-23T00:00:00.000Z",
+  "schemaVersion": 2,
+  "producer": "paseo-session-workbench 92b8aee GoalEngine（R57 cadence，真实引擎写入）",
+  "generatedAt": "2099-01-01T00:00:00.000Z",
+  "contract": {
+    "schemaVersion": 1,
+    "source": "paseo-session-workbench 92b8aee shared/goal/contracts.ts goalStopReasonSchema/goalRetryPlanSchema + shared/goal/runtime.ts decide() 探针",
+    "swRoot": "C:/ai-work/r57",
+    "stopReasons": [
+      "user_stopped",
+      "user_paused",
+      "turn_failed",
+      "network_timeout",
+      "process_exit",
+      "max_continuations",
+      "no_progress",
+      "send_failed",
+      "delivery_unknown",
+      "agent_error",
+      "quota_wait",
+      "relay_missed",
+      "native_loop_lost",
+      "unrecoverable",
+      "too_frequent",
+      "retry_exhausted",
+      "unknown"
+    ],
+    "terminalStopReasons": [
+      "user_stopped",
+      "no_progress",
+      "unrecoverable",
+      "too_frequent",
+      "retry_exhausted"
+    ],
+    "retryModes": [
+      "transient",
+      "quota_reset",
+      "quota_unknown"
+    ],
+    "manualStopReasons": [
+      "turn_failed",
+      "network_timeout",
+      "process_exit",
+      "send_failed",
+      "delivery_unknown",
+      "agent_error",
+      "quota_wait",
+      "relay_missed",
+      "native_loop_lost",
+      "unknown"
+    ],
+    "confirmationWindowMs": 30000,
+    "retryPlanStaleGraceMs": 3600000,
+    "decisionByReason": {
+      "user_stopped": "stopped",
+      "user_paused": "unknown",
+      "turn_failed": "blocked",
+      "network_timeout": "blocked",
+      "process_exit": "blocked",
+      "max_continuations": "unknown",
+      "no_progress": "stopped",
+      "send_failed": "blocked",
+      "delivery_unknown": "blocked",
+      "agent_error": "blocked",
+      "quota_wait": "blocked",
+      "relay_missed": "blocked",
+      "native_loop_lost": "blocked",
+      "unrecoverable": "stopped",
+      "too_frequent": "stopped",
+      "retry_exhausted": "stopped",
+      "unknown": "blocked"
+    },
+    "generatedAt": "2099-01-01T00:00:00.000Z"
+  },
   "scenarios": [
     {
       "id": "fresh-draft",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
       "doc": {
         "version": 1,
         "agentId": "fresh-draft",
         "active": true,
         "status": "active",
-        "text": "新版目标·仅保存草稿",
+        "text": "R57新版目标·仅保存草稿",
         "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
         "archivedAt": null,
         "lastActiveProvider": "antigravity",
         "lastActiveModel": "fake-fast",
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
-        "maxContinuations": 30,
         "origin": "user",
-        "noProgressCount": 0
-      }
-    },
-    {
-      "id": "completed-no-intent-yet",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
-      "doc": {
-        "version": 1,
-        "agentId": "completed-no-intent-yet",
-        "active": true,
-        "status": "active",
-        "text": "新版目标·上一回合完成等待续跑",
-        "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
-        "archivedAt": null,
-        "lastActiveProvider": "antigravity",
-        "lastActiveModel": "fake-fast",
-        "nativeGoalProvider": null,
-        "continuationCount": 0,
-        "lastContinuedTurnId": null,
-        "maxContinuations": 30,
         "noProgressCount": 0,
-        "origin": "user",
-        "lastTurn": {
-          "turnId": "u1",
-          "outcome": "completed",
-          "at": 1797984000000
-        }
-      }
-    },
-    {
-      "id": "completed-continuation-pending",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
-      "doc": {
-        "version": 1,
-        "agentId": "completed-continuation-pending",
-        "active": true,
-        "status": "active",
-        "text": "新版目标·完成后已发续跑等生效",
-        "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
-        "archivedAt": null,
-        "lastActiveProvider": "antigravity",
-        "lastActiveModel": "fake-fast",
-        "nativeGoalProvider": null,
-        "continuationCount": 1,
-        "lastContinuedTurnId": "u1",
-        "maxContinuations": 30,
-        "lastTurn": {
-          "turnId": "u1",
-          "outcome": "completed",
-          "at": 1797984000000
-        },
-        "noProgressCount": 0,
-        "continuationIntent": {
-          "key": "u1",
-          "turnId": "u1",
-          "at": 1797984000000,
-          "sentAt": 1797984000000
-        },
-        "continuedTurnIds": [
-          "u1"
-        ],
-        "origin": "user",
-        "awaitingAutoTurn": true
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000
       }
     },
     {
       "id": "paused",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
       "doc": {
         "version": 1,
         "agentId": "paused",
         "active": true,
         "status": "active",
-        "text": "新版目标·用户手动暂停",
+        "text": "R57新版目标·用户手动暂停",
         "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
         "archivedAt": null,
         "lastActiveProvider": "antigravity",
         "lastActiveModel": "fake-fast",
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
-        "maxContinuations": 30,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "paused": true
       }
     },
     {
-      "id": "stopped-user-canceled",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "id": "completed-no-intent-yet",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
       "doc": {
         "version": 1,
-        "agentId": "stopped-user-canceled",
+        "agentId": "completed-no-intent-yet",
         "active": true,
         "status": "active",
-        "text": "新版目标·手动停止取消",
+        "text": "R57新版目标·上一回合完成等待续跑",
         "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
         "archivedAt": null,
         "lastActiveProvider": "antigravity",
         "lastActiveModel": "fake-fast",
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
-        "maxContinuations": 30,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
-          "turnId": "t1",
-          "outcome": "canceled",
-          "at": 1797984000000,
-          "cancelReason": "interrupted"
-        },
-        "obstruction": {
-          "reason": "user_stopped",
-          "since": 1797984000000
+          "turnId": "u1",
+          "outcome": "completed",
+          "at": 4070908800000
         }
       }
     },
     {
-      "id": "blocked-turn-failed",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "id": "completed-continuation-pending",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
       "doc": {
         "version": 1,
-        "agentId": "blocked-turn-failed",
+        "agentId": "completed-continuation-pending",
         "active": true,
         "status": "active",
-        "text": "新版目标·普通回合失败受阻",
+        "text": "R57新版目标·完成后已发续跑等生效",
         "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
         "archivedAt": null,
         "lastActiveProvider": "antigravity",
         "lastActiveModel": "fake-fast",
         "nativeGoalProvider": null,
-        "continuationCount": 0,
-        "lastContinuedTurnId": null,
-        "maxContinuations": 30,
-        "noProgressCount": 0,
-        "origin": "user",
+        "continuationCount": 1,
+        "lastContinuedTurnId": "u1",
         "lastTurn": {
-          "turnId": "t1",
-          "outcome": "failed",
-          "at": 1797984000000,
-          "message": "provider returned 500"
+          "turnId": "u1",
+          "outcome": "completed",
+          "at": 4070908800000
         },
-        "obstruction": {
-          "reason": "turn_failed",
-          "since": 1797984000000,
-          "detail": "provider returned 500"
-        }
-      }
-    },
-    {
-      "id": "blocked-quota-wait",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
-      "doc": {
-        "version": 1,
-        "agentId": "blocked-quota-wait",
-        "active": true,
-        "status": "active",
-        "text": "新版目标·额度耗尽受阻",
-        "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
-        "archivedAt": null,
-        "lastActiveProvider": "antigravity",
-        "lastActiveModel": "fake-fast",
-        "nativeGoalProvider": null,
-        "continuationCount": 0,
-        "lastContinuedTurnId": null,
-        "maxContinuations": 30,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
-        "origin": "user",
-        "lastTurn": {
-          "turnId": "t1",
-          "outcome": "failed",
-          "at": 1797984000000,
-          "message": "insufficient quota",
-          "code": "insufficient_quota"
+        "continuationIntent": {
+          "key": "u1",
+          "turnId": "u1",
+          "at": 4070908800000,
+          "messageId": "session-workbench:goal-continue:completed-continuation-pending:r1-c1-bb82030d:n1",
+          "sentAt": 4070908800000
         },
-        "obstruction": {
-          "reason": "quota_wait",
-          "since": 1797984000000,
-          "detail": "insufficient quota"
-        }
+        "continuedTurnIds": [
+          "u1"
+        ],
+        "origin": "user",
+        "recentContinuations": [
+          4070908800000
+        ],
+        "awaitingAutoTurn": true
       }
     },
     {
       "id": "interrupted-by-switch-canceled",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
       "doc": {
         "version": 1,
         "agentId": "interrupted-by-switch-canceled",
         "active": true,
         "status": "active",
-        "text": "新版目标·切号中断暂不落阻碍",
+        "text": "R57新版目标·切号中断暂不落阻碍",
         "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
         "archivedAt": null,
         "lastActiveProvider": "antigravity",
         "lastActiveModel": "fake-fast",
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
-        "maxContinuations": 30,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
           "turnId": "t1",
           "outcome": "canceled",
-          "at": 1797984000000,
+          "at": 4070908800000,
           "cancelReason": "interrupted",
           "interruptedBySwitch": true
         }
@@ -250,32 +227,608 @@
     },
     {
       "id": "interrupted-by-switch-failed",
-      "provenance": "paseo-session-workbench dev 待发版 GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
       "doc": {
         "version": 1,
         "agentId": "interrupted-by-switch-failed",
         "active": true,
         "status": "active",
-        "text": "新版目标·切号中断失败暂不落阻碍",
+        "text": "R57新版目标·切号中断失败暂不落阻碍",
         "revision": 1,
-        "createdAt": 1797984000000,
-        "updatedAt": 1797984000000,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
         "archivedAt": null,
         "lastActiveProvider": "antigravity",
         "lastActiveModel": "fake-fast",
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
-        "maxContinuations": 30,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
           "turnId": "t1",
           "outcome": "failed",
-          "at": 1797984000000,
+          "at": 4070908800000,
           "message": "provider crashed",
           "interruptedBySwitch": true
         }
+      }
+    },
+    {
+      "id": "stopped-user-canceled",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "stopped-user-canceled",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·手动停止取消",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "canceled",
+          "at": 4070908800000,
+          "cancelReason": "interrupted"
+        },
+        "obstruction": {
+          "reason": "user_stopped",
+          "since": 4070908800000
+        }
+      }
+    },
+    {
+      "id": "waiting-retry-network",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "waiting-retry-network",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·断网退避等待重试",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 4070908800000,
+          "message": "socket hang up",
+          "code": "ECONNRESET"
+        },
+        "retryPlan": {
+          "id": "transient:network_timeout:4070908800000:n1",
+          "at": 4070908860000,
+          "reason": "network_timeout",
+          "failures": 1,
+          "firstFailureAt": 4070908800000,
+          "mode": "transient"
+        },
+        "obstruction": {
+          "reason": "network_timeout",
+          "since": 4070908800000,
+          "detail": "socket hang up"
+        },
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908800000,
+          "kind": "transient"
+        }
+      },
+      "stalePlanDecision": {
+        "at": 4070912460001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
+      }
+    },
+    {
+      "id": "waiting-retry-turn-failed",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "waiting-retry-turn-failed",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·Provider回合失败退避",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 4070908800000,
+          "message": "provider returned 500"
+        },
+        "retryPlan": {
+          "id": "transient:turn_failed:4070908800000:n1",
+          "at": 4070908860000,
+          "reason": "turn_failed",
+          "failures": 1,
+          "firstFailureAt": 4070908800000,
+          "mode": "transient"
+        },
+        "obstruction": {
+          "reason": "turn_failed",
+          "since": 4070908800000,
+          "detail": "provider returned 500"
+        },
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908800000,
+          "kind": "transient"
+        }
+      },
+      "stalePlanDecision": {
+        "at": 4070912460001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
+      }
+    },
+    {
+      "id": "waiting-quota-reset-known",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "waiting-quota-reset-known",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·限额有官方重置时间长等待",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
+        "archivedAt": null,
+        "lastActiveProvider": "claude",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 4070908800000,
+          "message": "insufficient quota",
+          "code": "insufficient_quota"
+        },
+        "retryPlan": {
+          "id": "quota:quota_wait:4070908800000:n1",
+          "at": 4070919660000,
+          "reason": "quota_wait",
+          "failures": 1,
+          "firstFailureAt": 4070908800000,
+          "mode": "quota_reset"
+        },
+        "obstruction": {
+          "reason": "quota_wait",
+          "since": 4070908800000,
+          "detail": "insufficient quota"
+        },
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908800000,
+          "kind": "quota"
+        }
+      },
+      "stalePlanDecision": {
+        "at": 4070923260001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
+      }
+    },
+    {
+      "id": "waiting-quota-reset-known-text",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "waiting-quota-reset-known-text",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·限额真实文案时区长等待",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
+        "archivedAt": null,
+        "lastActiveProvider": "claude",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 4070908800000,
+          "message": "You've hit your 5-hour limit · resets 3pm (America/Los_Angeles)",
+          "code": "rate_limit"
+        },
+        "retryPlan": {
+          "id": "quota:quota_wait:4070908800000:n1",
+          "at": 4070991660000,
+          "reason": "quota_wait",
+          "failures": 1,
+          "firstFailureAt": 4070908800000,
+          "mode": "quota_reset"
+        },
+        "obstruction": {
+          "reason": "quota_wait",
+          "since": 4070908800000,
+          "detail": "You've hit your 5-hour limit · resets 3pm (America/Los_Angeles)"
+        },
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908800000,
+          "kind": "quota"
+        }
+      },
+      "stalePlanDecision": {
+        "at": 4070995260001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
+      }
+    },
+    {
+      "id": "waiting-quota-unknown",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "waiting-quota-unknown",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·限额无重置时间长等待",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 4070908800000,
+          "message": "insufficient quota",
+          "code": "insufficient_quota"
+        },
+        "retryPlan": {
+          "id": "quota:quota_wait:4070908800000:n1",
+          "at": 4070910600000,
+          "reason": "quota_wait",
+          "failures": 1,
+          "firstFailureAt": 4070908800000,
+          "mode": "quota_unknown"
+        },
+        "obstruction": {
+          "reason": "quota_wait",
+          "since": 4070908800000,
+          "detail": "insufficient quota"
+        },
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908800000,
+          "kind": "quota"
+        }
+      },
+      "stalePlanDecision": {
+        "at": 4070914200001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
+      }
+    },
+    {
+      "id": "retry-accepted-awaiting-turn",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "retry-accepted-awaiting-turn",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·退避到点已受理续跑等待生效",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908860000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": "t1",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "message": "socket hang up",
+          "code": "ECONNRESET",
+          "at": 4070908800000
+        },
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "continuationIntent": {
+          "key": "plan:transient:network_timeout:4070908800000:n1:t1",
+          "turnId": "t1",
+          "at": 4070908860000,
+          "messageId": "session-workbench:goal-continue:retry-accepted-awaiting-turn:r1-c1-628b49d9:n1",
+          "sentAt": 4070908860000
+        },
+        "continuedTurnIds": [
+          "plan:transient:network_timeout:4070908800000:n1:t1"
+        ],
+        "origin": "user",
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908800000,
+          "kind": "transient"
+        },
+        "recentContinuations": [
+          4070908860000
+        ],
+        "awaitingAutoTurn": true
+      }
+    },
+    {
+      "id": "stale-confirmed-intent",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "stale-confirmed-intent",
+        "active": true,
+        "status": "active",
+        "text": "R57第三轮·已确认意图超过核对窗口仍是状态未知",
+        "revision": 1,
+        "createdAt": 4070908680000,
+        "updatedAt": 4070908740000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": "t1",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "message": "provider returned 500",
+          "at": 4070908680000
+        },
+        "baselineTurnId": null,
+        "baselineAt": 4070908680000,
+        "noProgressCount": 0,
+        "continuationIntent": {
+          "key": "plan:transient:turn_failed:4070908680000:n1:t1",
+          "turnId": "t1",
+          "at": 4070908740000,
+          "messageId": "session-workbench:goal-continue:stale-confirmed-intent:r1-c1-628b49d9:n1",
+          "sentAt": 4070908740000
+        },
+        "continuedTurnIds": [
+          "plan:transient:turn_failed:4070908680000:n1:t1"
+        ],
+        "origin": "user",
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908680000,
+          "kind": "transient"
+        },
+        "recentContinuations": [
+          4070908740000
+        ],
+        "awaitingAutoTurn": true
+      },
+      "decision": {
+        "at": 4070908770000,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
+      }
+    },
+    {
+      "id": "delivery-unknown",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "delivery-unknown",
+        "active": true,
+        "status": "active",
+        "text": "R57第三轮·待发同编号连接失败满十分钟未确认是否已发",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070909400001,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": "u1",
+        "lastTurn": {
+          "turnId": "u1",
+          "outcome": "completed",
+          "at": 4070908800000
+        },
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "continuationIntent": {
+          "key": "u1",
+          "turnId": "u1",
+          "at": 4070908800000,
+          "messageId": "session-workbench:goal-continue:delivery-unknown:r1-c1-bb82030d:n1",
+          "text": "【目标模式续跑 1】\n会话目标仍然有效且尚未完成。最新权威目标全文如下（以胶囊为准，高于任何历史文本）：\n<session-goal>\nR57第三轮·待发同编号连接失败满十分钟未确认是否已发\n</session-goal>\n请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。\n自检验收纪律：宣告完成前必须逐条对照目标的成功标准，核验真实执行/测试证据；禁止凭记忆或未实测的步骤宣称完成；仍有缺口就继续推进剩余缺口。\n目标全部完成并经实测验证后，调用 `session_goal_complete` 工具或在回复中输出 `<!-- GOAL_COMPLETE -->`；中途需调整目标请调用 `session_goal_update`；若用户已取消/删除目标，请立即停止并调用 `session_goal_cancel` 或输出 `<!-- GOAL_CANCELLED -->`。",
+          "action": "goal-continue",
+          "attempts": 1,
+          "lastAttemptAt": 4070908800000
+        },
+        "continuedTurnIds": [
+          "u1"
+        ],
+        "origin": "user",
+        "recentContinuations": [
+          4070908800000
+        ],
+        "obstruction": {
+          "reason": "delivery_unknown",
+          "since": 4070909400001
+        }
+      },
+      "decision": {
+        "at": 4070909400001,
+        "state": "blocked",
+        "action": "none",
+        "reason": "delivery_unknown",
+        "cause": null,
+        "text": "未确认是否已发送"
+      }
+    },
+    {
+      "id": "stopped-unrecoverable-login",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "stopped-unrecoverable-login",
+        "active": true,
+        "status": "active",
+        "text": "R57新版目标·登录失效不可恢复停止",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070908800000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
+        "noProgressCount": 0,
+        "origin": "user",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "at": 4070908800000,
+          "message": "Invalid API key · Please run [路径已隐藏]",
+          "code": "invalid_api_key"
+        },
+        "obstruction": {
+          "reason": "unrecoverable",
+          "since": 4070908800000,
+          "detail": "Invalid API key · Please run [路径已隐藏]"
+        }
+      }
+    }
+  ],
+  "compatibility": [
+    {
+      "id": "legacy-running-at-max",
+      "provenance": "旧版工作台真实格式输入（与 tests/goal/fixtures/legacy-goal-docs.json running/null 同形）经当前真实 parseGoalDoc 规范化并 decide 判定",
+      "inputDoc": {
+        "version": 1,
+        "agentId": "legacy-running-at-max",
+        "active": true,
+        "status": "active",
+        "text": "【旧版running次数用尽】目标全文保留",
+        "revision": 3,
+        "createdAt": 4070908790000,
+        "updatedAt": 4070908799000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 30,
+        "lastContinuedTurnId": "legacy-turn-29",
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [],
+        "loop": {
+          "state": "running",
+          "reason": null,
+          "since": 4070908799500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-30"
+        }
+      },
+      "canonicalDoc": {
+        "version": 1,
+        "agentId": "legacy-running-at-max",
+        "active": true,
+        "status": "active",
+        "text": "【旧版running次数用尽】目标全文保留",
+        "revision": 3,
+        "createdAt": 4070908790000,
+        "updatedAt": 4070908799000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 30,
+        "lastContinuedTurnId": "legacy-turn-29",
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": []
+      },
+      "decision": {
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown"
       }
     }
   ]

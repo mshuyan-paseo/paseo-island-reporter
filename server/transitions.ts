@@ -104,7 +104,8 @@ export class SessionTracker {
       } else {
         this.suppressedFinishedAt.delete(agent.id);
       }
-      const state = classifyState(agent, { hasActiveChild, hasWaitingChild, suppressStaleFinished });
+      // R57 第三轮 R6：状态映射必须使用与工作台判定相同的采样时刻，不能偷用墙钟 Date.now（否则过期意图两端结论漂移）。
+      const state = classifyState(agent, { hasActiveChild, hasWaitingChild, suppressStaleFinished }, nowMs);
       if (state === null) continue;
       const title = agent.title ?? "";
       const prev = this.sessions.get(agent.id);

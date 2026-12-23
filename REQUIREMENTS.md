@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-23`（派单 168 / R64：会话基础状态统一改用 `@getpaseo/protocol/agent-state-bucket` 的官方 `deriveAgentStateBucket`，灵动岛仅保留目标胶囊、同机子会话聚合、告警/去重/显示时长等后置层；目录对账经公开 `ref.refresh()` 取含 `waitingOn`/`pendingPermissions` 的完整快照，不轮询；收尾补齐单会话 refresh 瞬时失败降级与可取消退避补读、已删除/归档/关闭处理、订阅断开自动重建与代报同路径回归）
+- 最后更新：`2026-12-23`（R57 配套移植到 v0.1.19：以 R64 官方 `deriveAgentStateBucket` 桶为骨架并入工作台 R57 `retryPlan`/`continuationIntent`/确认窗口/宽限/旧 `loop@max` 判定与 `SessionTracker` 第三参 `nowMs`，保留 paused/obstruction 优先于旧 loop 影子与单会话 refresh 容错；仅推新功能分支 `feat/r57-retry-plan-v0119`，不合 dev/main、不发版）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -196,26 +196,39 @@
   - `tests/r42-child-rollup.test.mjs` :: `R42-08: plugin restart first reconcile (booted=false) with stale finished main and running child classifies running and suppresses gap fake-complete`
   - `tests/r42-child-rollup.test.mjs` :: `R42-09: reporter end-to-end passes serverId, isolates cross-host child, keeps local-child main running across view and emits 0 fake completion`
 
-### REQ-11：与会话工作台新旧目标事实的跨插件契约（派单 154-B）
+### REQ-11：与会话工作台新旧目标事实及 R57 重试节奏的跨插件契约（派单 154-B / R57）
+
 - 状态：`active`
-- 来源：主控新查出（2026-12-23，派单 154-B）；`session-workbench` 派单143-B 起不再写 `loop`，改存 `paused/obstruction/lastTurn`，reporter `readActiveUnstalledGoal` 只认旧 `loop.state==="stalled"`，导致新版已暂停/已停且带 finished 提醒的目标被一直拦截成“运行中”，不释放 completed 告警。
-- 原始需求：灵动岛必须同时正确理解旧版（≤v0.2.1，只有 `loop`）与新版（待发，无 `loop`）会话工作台目标文档；三台主机滚动升级期新旧共存，互不误判；两仓字段契约由真实工作台引擎产出夹具与测试锁定，防再次漂移。
+- 来源：派单 154-B（2026-12-23）修复新版工作台不再写 `loop` 后已暂停/已停目标被灵动岛一直拦截为运行中；R57 追加（`feat/r57-retry-plan` `7ef4158`，本轮移植到 v0.1.19 官方桶骨架 `feat/r57-retry-plan-v0119`）：工作台改为有界自动重试，等待重试时持久 `retryPlan` 且仍保留非终止 `obstruction`/`lastTurn.outcome=failed`，旧判断会把等待误报已停/完成；已受理重试则清计划/阻碍但 `lastTurn` 仍 failed。
+- 原始需求：灵动岛必须正确理解旧版 ≤v0.2.1（只有 `loop`）、v0.3.x（无 `retryPlan` 的 154-B 事实）、R57（持久重试计划/已发出续跑意图）三代持久化文档；滚动升级互不误判，停止/暂停立即释放完成提醒，等待重试与限额长等待不显示已停、不误报完成，工作台停用很久后不永远显示运行中；同时保持 v0.1.19 官方状态桶为会话基础状态的唯一判定骨架。
 - 验收场景与真实宿主契约：
-  1. 旧格式 `loop` 规则保持不变：`stalled`（任一旧原因）＝已停释放 `completed`；`running/waiting/resuming` 原样返回 `{loopState}` 且活跃；缺失/未知 loop 仍返回 `{loopState:null}`。
-  2. 新格式无 loop：`paused===true`、存在（非空）`obstruction`、或 `lastTurn.outcome` 为 `failed/canceled` 且 `interruptedBySwitch!==true`，一律视为已停：`readActiveUnstalledGoal` 返回 `null`，`idle+requiresAttention(finished)` 立即归类 `completed`（0 延迟释放转换），无提醒的 idle 不占活跃。
-  3. 新格式活跃未停：`lastTurn.outcome==="completed"` 等同旧 waiting/resuming——尚无待确认续跑意图返回 `{loopState:"waiting"}`，已写 `continuationIntent`/`switchRelay` 返回 `{loopState:"resuming"}`；`lastTurn` 为 failed/canceled 且 `interruptedBySwitch===true`（切号中断待落定接力）返回 `{loopState:"resuming"}`；两者 `idle+finished` 均保持 `running` 并吞掉中间完成提醒、不产生 transition。新鲜草稿无 `lastTurn`/停止事实仍为 `{loopState:null}`，有 finished 提醒活跃、无提醒不占岛。
-  4. `waiting`/`error` 告警优先级始终高于目标模式抑制，不变。
-  5. 测试样例不得手写猜字段：`tests/fixtures/session-workbench-goal-docs.json` 由 `tests/sw-goal-fixture.mjs` 直接 import 待发版 `session-workbench` 的 `GoalEngine` 并经 `set/onTurnBefore/onTurnAfter/pause` 真实写入 metadata；覆盖新鲜草稿、lastTurn completed（尚无意图/已有续跑意图）、paused、user_stopped canceled、turn_failed、quota_wait、interruptedBySwitch canceled/failed 九种真实输出。
-  6. 防两仓漂移：`tests/session-workbench-goal-contract.test.mjs` 运行期重新调用当前 `session-workbench` 引擎生成同样场景，与已提交夹具 `deepEqual`；任何字段/取值/映射语义变化即红，必须同步更新 reporter 契约，不可只改夹具凑绿。
+  1. 旧格式 `loop` 规则：`stalled`（任一旧原因）＝已停释放 `completed`；`running/waiting/resuming` 在无 `paused`/终止或非终止 `obstruction`/停止事实覆盖时原样返回 `{loopState}` 且活跃；缺失/未知 loop 仍返回 `{loopState:null}`。R57 第三轮起旧 `running` 且 `continuationCount>=maxContinuations` 视为 workbench unknown/不续跑，释放 `null`；未达 max 仍保持旧滚动兼容。
+  2. v0.3.x 无 `retryPlan` 保持现有行为：`paused===true`、普通 `obstruction`、`lastTurn.outcome` failed/canceled 且非切换中断仍为已停 `null` → idle+finished 立即 `completed`（0 延迟释放转换）；completed+意图/切换资格仍 active waiting/resuming；畸形/无效 `retryPlan` 或 `continuationIntent` 不得占岛、不抛错。
+  3. **paused 与终止原因优先（R64×R57）**：`paused===true` 最高优先直接 null；终止原因来自工作台唯一来源的生成契约 `shared/session-workbench-goal-contract.generated.ts`（真实 `goalStopReasonSchema` + `decide()` 探针推导：user_stopped、no_progress、unrecoverable、too_frequent、retry_exhausted；`max_continuations` 仅只读兼容，`decisionByReason.max_continuations==="unknown"` 不属终止），即使残留旧 `loop.state="running"`、脏 `retryPlan`/意图也先判已停；`classify.ts` 不手抄原因清单。`obstruction.reason==="delivery_unknown"`（待发满10分钟未确认）同样立即 null，不冒充自动运行。
+  4. **非终止阻碍/旧 loop 影子与活跃覆盖**：R64 的 `paused`、终止阻碍、`delivery_unknown`、其余任意 `obstruction` 与 `lastTurn failed/canceled` 非切换停止事实优先于残留旧 `loop` 影子（不能因 `loop.state="running"` 一直显示运行中）；但非终止 `obstruction`（network_timeout/turn_failed/quota_wait 等）不提前吞掉 R57 有效 `retryPlan` 或 `failed`+有效 `continuationIntent`，它们分别返回 `{loopState:"waiting"}`/`{loopState:"resuming"}`。
+  5. **等待重试/限额长等待**：schema 形状有效的 `retryPlan`（id/reason/failures/firstFailureAt/mode 合法、at 非负整数）即使 `lastTurn=failed` 且存在非终止阻碍（network_timeout/turn_failed/quota_wait 等）仍返回 `{loopState:"waiting"}`；idle+official attention/finished 归 running、无提醒 idle（官方 done）也继续等待；限额已知重置（usage 窗口或真实文案时区）数小时及未知限额30分钟均不按“过期”误停。
+  6. **重试已发出**：`lastTurn.outcome=failed` 且 `continuationIntent` 结构有效（key/turnId/at，合法可选 sentAt/messageId；sentAt 缺省=已写意图待落定）返回 `{loopState:"resuming"}`，不因上一回合 failed 当已停，并优先于旧 loop 影子；空/畸形意图退回 failed 已停路径。
+  7. **陈旧计划宽限上限**：有效计划 `at` 未来或到期后 `RETRY_PLAN_STALE_GRACE_MS=1小时` 内（含边界）等待；超过1毫秒即释放为已停。依据：工作台正常在 `at` 当刻唤醒，最慢稳态重试/未知限额间隔30分钟，引擎唤醒定时器最长分片 `GOAL_RETRY_TIMER_CHUNK_MS=60分钟`；超过一小时仍未被消费只能是插件停用/失联，不能无限显示运行中。
+  8. **R64 官方桶优先**：`classifyState(agent, context?, now?)` 仍先调用官方 `deriveAgentStateBucket`/`OFFICIAL_BUCKET_TO_ISLAND`；官方 `needs_input`/`failed` 直接返回，压过目标层（未读 error+有效 retryPlan 仍显示“出错”，待审批仍“待确认”）；已读 error 属官方 done，不在 error 生命周期被 retryPlan 复活。随后才在本机 `hasWaitingChild→waiting`、运行/等待→running、`hasActiveChild→running` 之后，于官方 `attention/idle` 与 `done/idle` 两个活跃分支调用 `readActiveUnstalledGoal(agent, now)`（两处都传 `now`）；`SessionTracker.reconcile(agent, nowMs)` 以第三参 `nowMs` 调 `classifyState(..., nowMs)`，并与官方 `officialStateBucket` 子会话层共存。
+  9. **真实引擎夹具，不手写**：`tests/sw-goal-fixture.mjs` 直接 import `session-workbench` 的 `GoalEngine/parseGoalDoc/decide`（假时钟仅推进，生产 cadence/定时器路径），真实写入 `set/onTurnBefore/onTurnAfter/pause/到点续跑` 覆盖 16 个场景：fresh-draft、paused、completed-no-intent-yet、completed-continuation-pending、切号中断 canceled/failed、stopped-user-canceled、waiting-retry-network、waiting-retry-turn-failed、waiting-quota-reset-known（usage 第二来源）、waiting-quota-reset-known-text（真实时区文案）、waiting-quota-unknown、retry-accepted-awaiting-turn（到点真实定时器已发续跑）、stale-confirmed-intent、delivery-unknown、stopped-unrecoverable-login；另带旧格式 running@max 兼容向量。`tests/fixtures/session-workbench-goal-docs.json` 由 `node tests/sw-goal-fixture.mjs --update` 从 `SESSION_WORKBENCH_ROOT=C:\ai-work\r57` 当前 `shared/goal` 真实生成（本轮仅 `contract.swRoot` 与分支 92b8aee 生成物不同，其余文档逐字段一致；来源字符串仍沿用分支脚本常量，待 `4720af60` 合并最终工作台后按主控安排最后刷新 `--update`）；`-v030.json` 保留 154-B 旧引擎真实产物作为两代兼容基线。
+  10. **沿用并扩展跨仓漂移守卫**：测试运行期从 `SESSION_WORKBENCH_ROOT` 重新调用真实引擎，`deepEqual` 已提交夹具，并逐字比对生成契约模块与真实 schema/decide 推导结果；字段、终止集合、模式、文档形状或时钟边界漂移立即变红，须同步重新生成，不可手改 JSON/生成文件凑绿。
 - 验证级别：`auto`
 - 自动化验证：
-  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 跨仓漂移守卫：待发版 session-workbench 引擎当前真实输出与已提交夹具深度相等`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `154-B/R57 跨仓漂移守卫：session-workbench 92b8aee 引擎当前真实输出与夹具及生成契约逐字一致`
   - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 新文档 paused/obstruction/lastTurn canceled/failed 均按已停释放 finished，不再永远显示运行中`
   - `tests/session-workbench-goal-contract.test.mjs` :: `154-B lastTurn failed/canceled 且非 interruptedBySwitch 即使阻碍字段暂缺也按已停（由引擎产出文档派生隔离验证）`
   - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 新文档 lastTurn completed 且未停止等同旧 waiting/resuming：保持活跃并吞掉中间 finished 完成提醒`
   - `tests/session-workbench-goal-contract.test.mjs` :: `154-B interruptedBySwitch=true 的 canceled/failed 不视为已停，切换接力期间仍活跃`
   - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 旧格式 loop 规则保持不变（三台主机滚动升级期同时支持新旧文档）`
   - `tests/session-workbench-goal-contract.test.mjs` :: `154-B 转换追踪：新文档从 running 到 paused/stopped finished 立即完成，completed+接力保持 running`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57 等待重试（临时各档）不显示已停、不误报完成；真正 idle+finished 仍归 running`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57 限额长等待：有真实重置（usage/时区文案）与未知限额三种持久计划在到期前后都保持运行中`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57 重试已发出：真实受理后的 failed+continuationIntent 视为续跑中（含未落定 sentAt），坏意图不掩盖已停`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57 已停/已暂停仍立即释放完成提醒：paused、手动停止、登录失效不可恢复均零延迟 completed`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57 v0.3.x 无 retryPlan 旧事实保持现有行为；格式无效的 retryPlan 不占岛`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57 过期很久的 retryPlan 有界宽限：at+1小时仍等待，超过1毫秒即释放，插件停用不永远显示运行中`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57×R64 官方桶优先：未读 error/待审批压过目标层，已读 error 不因 retryPlan 复活；paused/终止/非终止阻碍压过旧 loop 影子`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57×R64 清零重试与旧 loop：failed+有效意图优先为 resuming，过期意图/普通停止仍释放，SessionTracker 同源传 nowMs`
 
 ### REQ-12：灵动岛基础状态统一采用 Paseo 官方 deriveAgentStateBucket（派单 168 / R64）
 - 状态：`active`
@@ -254,6 +267,23 @@
   - `tests/r64-refresh-resilience.test.mjs` :: `R64-19 用户可见修正：暂停的目标优先于残留旧 loop 字段，释放已完成而不是运行中`
   - `tests/r64-refresh-resilience.test.mjs` :: `R64-20 其余官方对齐变化：attention(null)→completed、permission 原因→waiting、已读 error 仍在等待→running`
 
+### REQ-13：工作台 R57 第三轮两端口径一致（派单156 R6）
+
+- 状态：`active`
+- 来源：会话工作台 R57 第三轮 R6（派单156）与独立终审 `review-r57-final.md` 第六节；原配套分支 `feat/r57-retry-plan` `7ef4158`，本轮移植到 v0.1.19 官方桶骨架 `feat/r57-retry-plan-v0119`（仅推新功能分支，不合 dev/main、不发版）。
+- 原始需求：工作台的“状态未知/只能人工继续/过期孤儿计划”与灵动岛判定使用同一采样时刻与同一生成契约，岛不永久显示 running，也不在两端窗口/宽限边界早停或晚停。
+- 验收场景与真实宿主契约：
+  1. `stale-confirmed-intent`：已确认意图在30秒确认窗口内岛保持 running；到达窗口即与工作台 unknown(turn_unknown,action none) 一致释放活跃占位，空闲+finished 提醒呈现 completed，不假装自动续跑。
+  2. `delivery-unknown`：待发满10分钟无结论，工作台 blocked(delivery_unknown,action none)，岛立即释放占位并保留完成提醒；不得被残留 continuationIntent 重新冒充 resuming；d472 无正文编号意图（有 messageId 无 text/action 且 sentAt 缺省）同样立即释放。
+  3. 超期孤儿 retryPlan：工作台与岛共享 `retryPlanStaleGraceMs=3600000`（含边界仍活跃，超过1ms 工作台 unknown、岛释放）；`SessionTracker` 必须使用调用方采样时刻 `nowMs` 传入 `classifyState`，不得内部偷用墙钟。
+  4. 旧 `running@max`：工作台唯一解析入口移除旧 loop 且不再落 max 阻碍、判 unknown 不续跑；岛对达到旧 max 的 running 文档释放，未达 max 的旧滚动兼容行为不变。
+  5. 滚动发布顺序：先升级并启用工作台（写新事实/待发协议/延迟清理），观察一个确认窗口后再升级灵动岛；反过来先只升岛兼容旧字段。只升工作台时旧岛对 delivery_unknown/过期意图可能仍显示 running 至终态或旧宽限；只升岛时新岛对旧工作台不认识的 delivery_unknown 已能释放，旧工作台仍自行处理节奏。禁止两仓未完成同步前合 dev/发版。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57第三轮 R6 过期意图：窗口内仍续跑中，达到确认窗口即与工作台 unknown 一致释放；delivery_unknown立即释放`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57第三轮 R6 超期重试计划：工作台 unknown(turn_unknown) 与岛同一小时宽限边界释放`
+  - `tests/session-workbench-goal-contract.test.mjs` :: `R57第三轮 R6 旧 running@max：工作台真实解析为 unknown/不续跑，岛释放而不是永久 running`
+
 ## 非目标与显式取舍
 
 - 不单独发 `/api/events/paseo_island_transition`：告警令牌随快照单请求原子送达，避免跨 HA 去抖窗口连推两次。
@@ -263,6 +293,9 @@
 
 ## 需求变更记录
 
+- `2026-12-23`（R57 配套移植到 v0.1.19，基线 `origin/main` `2bde72e` / v0.1.19，新分支 `feat/r57-retry-plan-v0119`，仅推新功能分支不合 dev/main 不发版）：以 R64 官方 `deriveAgentStateBucket` 桶为骨架手工并入 `feat/r57-retry-plan` `7ef4158` 的 R57 目标事实逻辑——保留 `officialStateBucket`/`OFFICIAL_BUCKET_TO_ISLAND`/子会话官方桶聚合与 `paused`/终止阻碍/非终止阻碍优先于残留旧 `loop` 影子（R64-02 回归约束），同时有效 `retryPlan`（含宽限 1 小时）与 `failed`+有效 `continuationIntent`/过期/`delivery_unknown`/旧 `running@max`/d472 坏意图按 R57 判定且不提前被非终止阻碍吞掉；`readActiveUnstalledGoal(agent, now)` 与 `classifyState(agent, context?, now=Date.now())` 在官方 `attention/idle` 与 `done/idle` 两处活跃分支均传 `now`；`server/transitions.ts` 保留官方 `officialStateBucket` 子会话层并传第三参 `nowMs`。新增 `shared/session-workbench-goal-contract.generated.ts`/`tests/fixtures/session-workbench-goal-docs-v030.json`，`tests/sw-goal-fixture.mjs` 与契约测试并入；用当前 `SESSION_WORKBENCH_ROOT=C:\ai-work\r57` 的 `shared/goal` 重新运行 `sw-goal-fixture.mjs --update`，夹具仅 `contract.swRoot` 变为 `C:/ai-work/r57`（其余场景/契约与分支生成物逐字段一致），契约测试新增 2 条 R64×R57 合并优先级/时钟贯通用例，共 18 条；待 `4720af60` 合并最终工作台后按主控安排最后刷新 `--update` 再发版。
+- `2026-12-23`（派单156 R57第三轮/R6，来自 `feat/r57-retry-plan` `7ef4158`，仅随新分支 `feat/r57-retry-plan-v0119` 保留，不合 dev/main 不发版）：岛 `readActiveUnstalledGoal` 接入生成契约的确认窗口/孤儿计划宽限；过期已确认意图、`delivery_unknown`、旧 `running@max` 均不再永久 running；`SessionTracker` 使用调用方采样时刻；生成器覆盖 16 个真实引擎场景+旧格式 running@max 兼容向量；契约测试覆盖 R57第三轮 R6 三条。
+- `2026-12-23`（R57 灵动岛配套，来自 `feat/r57-retry-plan` `7ef4158`，基线原为 `b18abf1` / v0.1.18，本轮手工移植到 v0.1.19 官方桶骨架）：`readActiveUnstalledGoal` 增加可选 `now` 时钟并识别工作台 R57：paused/终止原因优先 null、有效 `retryPlan` 1小时宽限内 waiting/超过宽限 null、failed+有效 `continuationIntent` resuming；终止原因/重试模式/完整停止原因来自真实工作台 schema+decide 生成模块，不手抄。真实引擎生成场景新夹具，旧154-B真实夹具保留 `-v030.json` 基线。提交说明、测试与门禁结果见本轮汇报（证据 `artifacts/self-check-133/fix-154/evidence-168/r57-port-*`，不入 Git）。
 - `2026-12-23`（派单 168 / R64，基线 `origin/dev` `b18abf1` / v0.1.18，新分支 `feat/official-state`，发版 v0.1.19）：`server/classify.ts` 删除自写权限/错误/运行/等待优先级，改调官方 `deriveAgentStateBucket` 并集中 `OFFICIAL_BUCKET_TO_ISLAND`；`waitingCount` 复用官方 `getAgentWaitingOn`；保留目标胶囊与同机子会话后置层（显式暂停/受阻/停摆优先于残留 loop）。`server/reporter.ts` fullList 经公开 `ref.refresh()` 补齐完整 `pendingPermissions/metadata`；收尾加固：已归档/已关闭不逐个读取，确认 refresh 返回空只跳过该会话，单会话瞬时失败按 `updatedAt` 取列表精简与已有快照较新者降级（`chooseFallbackSnapshot`），其余会话照常落库，唯一可取消退避补读链 `REFRESH_RETRY_DELAYS_MS=2s/5s/10s/30s` 成功后升级完整快照并停表，`stop()`/订阅 upsert·remove/后续成功对账取消，不新增常驻 interval；订阅断开期间回退对账用完整快照恢复并在退避到点自动重建；`relay-manager` 为远端主机创建的仍是同一 `createReporter`，同一判定/完整快照/容错路径。新增 `tests/r64-refresh-resilience.test.mjs` 15 条，在旧代码 b18abf1 临时树先跑红：14 红 1 绿（唯一绿为等待子会话显示运行中，属既有行为核对），新代码定向 15/15 绿；原 `r64-official-state.test.mjs` 6 条保留并绿。更新受官方语义影响的 classify/r42/fix73b 旧断言；同步三份共享母版（check-docs、check-host-compile、local-daemon-connection）。证据 `artifacts/self-check-133/fix-154/evidence-168/`（不入 Git）。
 - `2026-12-23`（派单 154-B 发版前置，基线 dev `988d41f`，独立提交，仅推 dev 不发版不改版本号）：本机宿主已为 `0.22.3`，按 `check-host-compile` 依赖/宿主对齐要求，将 `package.json` 中既有 `@getpaseo/*` 精确升级——runtime `dependencies.@getpaseo/client`、`devDependencies.@getpaseo/plugin` 均 `0.22.2→0.22.3`；`package-lock.json` 同步 root pins、integrity/resolved 及传递 `@getpaseo/protocol`、`@getpaseo/relay` `0.22.3`。`paseo-plugin.json requirements.paseo` 保持 `>=0.22.2`，不改版本号/tag/main、不动 `scripts/` 母版、历史记录中的旧版本叙述保留。现时态 `OVERVIEW.md` 能力与边界 SDK pin 同步 `0.22.3` 并在 Unreleased 入档。实跑 `npm run typecheck` PASS；`npm run build:check` PASS：`[check-host-compile] PASS host=0.22.3 installedSdk=0.22.3 id=paseo-island-reporter clientBytes=0 serverBytes=4903614 compileMs=16428`。证据 `fix-154/evidence-b/reporter-sdk-0223-typecheck.log`、`reporter-sdk-0223-build-check.log`、`reporter-sdk-0223-{client,plugin}-install.log`。
 - `2026-12-23`（派单 154-B，基线 dev `e3f6772` / v0.1.17，只改 paseo-island-reporter，先红后绿，仅推 dev 不发版不改版本号）：`server/classify.ts readActiveUnstalledGoal` 在保留旧 `loop` 规则不变的前提下同时识别新版事实：`paused===true`/存在 `obstruction`/lastTurn `failed|canceled` 且非 `interruptedBySwitch` 判已停返回 null，使带 finished 提醒的已暂停/已停目标立即释放 completed；lastTurn completed 且未停按是否已有续跑意图/切换资格映射 waiting/resuming，interruptedBySwitch 中断映射 resuming，继续拦截中间完成提醒；新鲜草稿与无 lastTurn 保持旧降级口径。新增 `tests/sw-goal-fixture.mjs` 直接运行待发版工作台真实 `GoalEngine` 输出九场景文档至 `tests/fixtures/session-workbench-goal-docs.json`；新增 `tests/session-workbench-goal-contract.test.mjs` 7 条（红基线 `fix-154/evidence-b/reporter-goal-red.log`：5 红 2 绿，旧实现 paused/stopped 永远 running、completed 新文档未识别；修复后 `reporter-goal-green1.log` 7/7 绿），运行期重生成夹具对照作跨仓字段漂移守卫；`fix73b`/`classify`/`transitions`+新测试定向 55/55、`npm run typecheck` 通过，完整门禁留 release.mjs。同步 REQ-11 与测试绑定；本仓无 CHANGELOG.md，按既有约定更新 OVERVIEW「Unreleased / 版本说明」及目标模式判定段落。
