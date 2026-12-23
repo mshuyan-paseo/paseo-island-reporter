@@ -23,7 +23,6 @@ export const SESSION_WORKBENCH_GOAL_CONTRACT = {
   ],
   "terminalStopReasons": [
     "user_stopped",
-    "max_continuations",
     "no_progress",
     "unrecoverable",
     "too_frequent",

@@ -216,7 +216,7 @@ export async function buildSessionWorkbenchGoalFixture(swRoot) {
     {
       id: 'waiting-quota-reset-known', text: 'R57新版目标·限额有官方重置时间长等待', provider: 'claude',
       listUsage: { providers: [{ providerId: 'claude', status: 'available', windows: [{ usedPct: 100, remainingPct: 0, resetsAt: new Date(resetAt).toISOString() }] }] },
-      run: runRetryableFailure({ message: 'rate limit exceeded', code: 'rate_limit' }),
+      run: runRetryableFailure({ message: 'insufficient quota', code: 'insufficient_quota' }),
     },
     { id: 'waiting-quota-reset-known-text', text: 'R57新版目标·限额真实文案时区长等待', provider: 'claude', run: runRetryableFailure({ message: "You've hit your 5-hour limit · resets 3pm (America/Los_Angeles)", code: 'rate_limit' }) },
     { id: 'waiting-quota-unknown', text: 'R57新版目标·限额无重置时间长等待', run: runRetryableFailure({ message: 'insufficient quota', code: 'insufficient_quota' }) },

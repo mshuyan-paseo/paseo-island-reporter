@@ -26,7 +26,6 @@
     ],
     "terminalStopReasons": [
       "user_stopped",
-      "max_continuations",
       "no_progress",
       "unrecoverable",
       "too_frequent",
@@ -43,7 +42,7 @@
       "turn_failed": "blocked",
       "network_timeout": "blocked",
       "process_exit": "blocked",
-      "max_continuations": "stopped",
+      "max_continuations": "unknown",
       "no_progress": "stopped",
       "send_failed": "blocked",
       "agent_error": "blocked",
@@ -378,8 +377,8 @@
           "turnId": "t1",
           "outcome": "failed",
           "at": 4070908800000,
-          "message": "rate limit exceeded",
-          "code": "rate_limit"
+          "message": "insufficient quota",
+          "code": "insufficient_quota"
         },
         "retryPlan": {
           "id": "quota:quota_wait:4070908800000:n1",
@@ -392,7 +391,7 @@
         "obstruction": {
           "reason": "quota_wait",
           "since": 4070908800000,
-          "detail": "rate limit exceeded"
+          "detail": "insufficient quota"
         },
         "failureStreak": {
           "count": 1,

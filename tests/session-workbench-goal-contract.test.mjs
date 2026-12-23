@@ -50,7 +50,9 @@ test('154-B/R57 跨仓漂移守卫：session-workbench 92b8aee 引擎当前真�
   assert.equal(currentDocs.get('completed-continuation-pending').lastTurn.outcome, 'completed');
   assert.ok(currentDocs.get('completed-continuation-pending').continuationIntent);
   assert.equal(currentDocs.get('fresh-draft').lastTurn, undefined);
-  assert.deepEqual(fresh.contract.terminalStopReasons, ['user_stopped', 'max_continuations', 'no_progress', 'unrecoverable', 'too_frequent', 'retry_exhausted']);
+  assert.deepEqual(fresh.contract.terminalStopReasons, ['user_stopped', 'no_progress', 'unrecoverable', 'too_frequent', 'retry_exhausted']);
+  assert.equal(fresh.contract.stopReasons.includes('max_continuations'), true, '旧字段只读兼容仍在枚举内');
+  assert.equal(fresh.contract.decisionByReason.max_continuations, 'unknown', 'R57-07：旧总次数上限不再推导为已停，灵动岛不得据它释放活跃目标');
   assert.equal(fresh.contract.stopReasons.length, 16);
 });
 
