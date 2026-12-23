@@ -9,7 +9,7 @@ import {
 import { SESSION_WORKBENCH_GOAL_CONTRACT } from "../shared/session-workbench-goal-contract.generated.ts";
 
 /**
- * R64：会话基础状态只调用 Paseo 0.22.3 官方 deriveAgentStateBucket。
+ * R64：会话基础状态只调用 Paseo 官方（锁定 SDK 0.22.4）deriveAgentStateBucket。
  * 本文件不再自行实现“谁优先、什么算未读错误、什么算等待”。官方桶到灵动岛
  * 基础显示的映射集中在 OFFICIAL_BUCKET_TO_ISLAND；映射后的灵动岛特有覆盖
  * （目标模式拦截、同机子会话聚合）在 classifyState 后段，不改变官方桶本身。
