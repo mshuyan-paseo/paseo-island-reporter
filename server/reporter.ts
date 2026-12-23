@@ -19,6 +19,13 @@ export const HEARTBEAT_MS = 60_000;
 export const FALLBACK_TICK_MS = 45_000;
 export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
 export const CONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
+/** R64: single-session full-snapshot re-reads after a transient refresh failure (last value repeats). */
+export const REFRESH_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
+
+type RefreshResult = { agent?: AgentLike | null } | null | undefined;
+interface RefreshableAgentsApi {
+  ref?: (id: string) => { refresh?: () => Promise<RefreshResult> } | null | undefined;
+}
 
 /** Reads the local daemon serverId from PASEO_HOME/server-id (empty when unavailable). */
 export async function readLocalServerId(): Promise<string> {
@@ -63,6 +70,34 @@ function entryAgent(entry: unknown): AgentLike | null {
   const wrapped = (entry as { agent?: AgentLike } | null)?.agent;
   const agent = wrapped ?? (entry as AgentLike | null);
   return agent && typeof agent.id === "string" ? agent : null;
+}
+
+function snapshotFreshnessMs(agent: AgentLike): number | null {
+  const raw = agent.updatedAt;
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/** Real full snapshots always carry pendingPermissions (AgentSnapshotPayload); list items never do. */
+function isCompleteSnapshot(agent: AgentLike): boolean {
+  return Array.isArray(agent.pendingPermissions);
+}
+
+/**
+ * R64 fallback when a single refresh fails transiently: keep whichever of the existing cached
+ * snapshot and the slim list item is newer. On equal/missing timestamps prefer the complete one.
+ */
+export function chooseFallbackSnapshot(listed: AgentLike, existing: AgentLike | undefined): AgentLike {
+  if (!existing) return listed;
+  const listedAt = snapshotFreshnessMs(listed);
+  const existingAt = snapshotFreshnessMs(existing);
+  if (existingAt === null && listedAt === null) return isCompleteSnapshot(existing) ? existing : listed;
+  if (existingAt === null) return listed;
+  if (listedAt === null) return existing;
+  if (existingAt > listedAt) return existing;
+  if (listedAt > existingAt) return listed;
+  return isCompleteSnapshot(existing) ? existing : listed;
 }
 
 export function createReporter(deps: ReporterDeps) {
@@ -125,6 +160,16 @@ export function createReporter(deps: ReporterDeps) {
   // generations; stop() invalidates them and clears the window.
   let listGeneration = 0;
   let listWindow: Map<string, { kind: "upsert"; agent: AgentLike } | { kind: "remove" }> | null = null;
+  // R64 fault tolerance: sessions whose single-session full-snapshot refresh failed transiently.
+  // Each keeps a usable fallback in `agents` (newer of slim list item / cached snapshot) and is
+  // re-read by ONE cancellable, backoff-armed one-shot timer chain. Empty in steady state; no
+  // permanent interval is added. A successful read, removal/archive, subscription upsert, or
+  // stop() clears the corresponding entry (and the timer once nothing remains to re-read).
+  const pendingRefresh = new Map<string, { token: number; baseline: AgentLike | null }>();
+  let refreshRetryTimer: unknown = null;
+  let refreshRetryDelayIndex = 0;
+  let refreshTokenSeq = 0;
+  let refreshFailStreak = 0;
 
   // Single-request atomic alert state machine. The alert token rides inside the snapshot's
   // attributes (ONE HTTPS request), so HA never sees a separate transition event that could
@@ -303,6 +348,137 @@ export function createReporter(deps: ReporterDeps) {
     if (canReport()) warnedDisabled = false;
   }
 
+  function clearRefreshRetryTimer(): void {
+    if (refreshRetryTimer !== null) {
+      timers.clearTimeout(refreshRetryTimer);
+      refreshRetryTimer = null;
+    }
+    refreshRetryDelayIndex = 0;
+  }
+
+  function settleRefreshRetries(): void {
+    if (pendingRefresh.size > 0) return;
+    clearRefreshRetryTimer();
+    if (refreshFailStreak > 0) {
+      log(`Snapshot refresh recovered after ${refreshFailStreak} failure(s)`);
+      refreshFailStreak = 0;
+    }
+  }
+
+  function cancelPendingRefresh(id: string): void {
+    if (!pendingRefresh.delete(id)) return;
+    settleRefreshRetries();
+  }
+
+  function armRefreshRetryTimer(): void {
+    if (stopped || refreshRetryTimer !== null || pendingRefresh.size === 0) return;
+    const index = Math.min(refreshRetryDelayIndex, REFRESH_RETRY_DELAYS_MS.length - 1);
+    refreshRetryDelayIndex = Math.min(refreshRetryDelayIndex + 1, REFRESH_RETRY_DELAYS_MS.length - 1);
+    refreshRetryTimer = timers.setTimeout(() => {
+      refreshRetryTimer = null;
+      void retryPendingRefreshes();
+    }, REFRESH_RETRY_DELAYS_MS[index]);
+  }
+
+  function noteRefreshFailure(err: unknown): void {
+    refreshFailStreak += 1;
+    if (shouldLogFailure(refreshFailStreak)) {
+      log(`Snapshot refresh failed (x${refreshFailStreak}): ${cappedDetail(err)}`);
+    }
+  }
+
+  function refreshResultSupersedes(fresh: AgentLike, current: AgentLike): boolean {
+    const freshAt = snapshotFreshnessMs(fresh);
+    const currentAt = snapshotFreshnessMs(current);
+    if (freshAt !== null && currentAt !== null) return freshAt >= currentAt;
+    if (freshAt !== null && currentAt === null) return true;
+    if (freshAt === null && currentAt !== null) return false;
+    return isCompleteSnapshot(fresh) || !isCompleteSnapshot(current);
+  }
+
+  /**
+   * R64: backoff re-read for sessions that only had a fallback snapshot after a transient refresh
+   * failure. Reads go through the same public PaseoAgentHandle.refresh() and update `agents`
+   * through the same recompute() path, so a recovered full snapshot (e.g. pendingPermissions)
+   * immediately replaces the slim fallback. The chain is one-shot per step: when nothing is pending
+   * no timer exists; stop()/removal/subscription upsert/a successful fullList cancels it.
+   */
+  async function retryPendingRefreshes(): Promise<void> {
+    if (stopped || !daemon || pendingRefresh.size === 0) return;
+    try {
+      const api = daemon.api.agents as typeof daemon.api.agents & RefreshableAgentsApi;
+      const batch = [...pendingRefresh.entries()].map(([id, state]) => ({ id, token: state.token, baseline: state.baseline }));
+      let nextIndex = 0;
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const at = nextIndex++;
+          if (at >= batch.length) return;
+          if (stopped) return;
+          const { id, token, baseline } = batch[at]!;
+          const entry = pendingRefresh.get(id);
+          if (!entry || entry.token !== token) continue;
+          const current = agents.get(id);
+          if (current === undefined || current.archivedAt || current.status === "closed") {
+            // Gone/archived/closed: no refresh needed; never resurrect a stale fallback.
+            pendingRefresh.delete(id);
+            continue;
+          }
+          let fresh: RefreshResult;
+          try {
+            const handle = typeof api.ref === "function" ? api.ref(id) : null;
+            if (!handle || typeof handle.refresh !== "function") throw new Error("Agent refresh unavailable");
+            fresh = await handle.refresh();
+          } catch (err) {
+            if (stopped) return;
+            if (pendingRefresh.get(id)?.token === token) noteRefreshFailure(err);
+            continue; // still pending -> next backoff step is armed after the round
+          }
+          if (stopped) return;
+          const latest = pendingRefresh.get(id);
+          if (!latest || latest.token !== token) continue; // cancelled or superseded while in flight
+          if (!fresh || !fresh.agent) {
+            // Confirmed no longer exists: drop the degraded fallback (and replay the removal over
+            // any in-flight fullList window so a stale page cannot resurrect it).
+            if (agents.get(id) === baseline) {
+              agents.delete(id);
+              listWindow?.set(id, { kind: "remove" });
+              pendingRefresh.delete(id);
+              recompute();
+            } else {
+              pendingRefresh.delete(id);
+            }
+            continue;
+          }
+          const freshAgent = fresh.agent;
+          const currentNow = agents.get(id);
+          if (currentNow === undefined) {
+            pendingRefresh.delete(id);
+            continue;
+          }
+          if (currentNow !== baseline && !refreshResultSupersedes(freshAgent, currentNow)) {
+            // A concurrently installed snapshot is newer than this late read: keep it. If it is
+            // already complete no further retry is needed; otherwise keep waiting for a newer read.
+            if (isCompleteSnapshot(currentNow)) pendingRefresh.delete(id);
+            continue;
+          }
+          agents.set(id, freshAgent);
+          listWindow?.set(id, { kind: "upsert", agent: freshAgent });
+          pendingRefresh.delete(id);
+          recompute();
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(8, Math.max(1, batch.length)) }, () => worker()));
+      if (stopped) return;
+      if (pendingRefresh.size > 0) armRefreshRetryTimer();
+      else settleRefreshRetries();
+    } catch (err) {
+      if (stopped) return;
+      noteRefreshFailure(err);
+      if (pendingRefresh.size > 0) armRefreshRetryTimer();
+      else settleRefreshRetries();
+    }
+  }
+
   async function fullList(): Promise<void> {
     if (!daemon || stopped) return;
     const generation = ++listGeneration;
@@ -331,24 +507,43 @@ export function createReporter(deps: ReporterDeps) {
       // R64：分页 list entry 是 AgentListItemPayload（无 pendingPermissions/metadata），
       // 不能作为官方状态判定输入。对每个条目经公开 PaseoAgentHandle.refresh() 取完整
       // AgentSnapshotPayload；这是订阅快照/重连对账的一次性读取，不新增轮询。
+      // R64 容错：已归档/closed 无需逐个读取；确认已不存在（refresh 返回空）只跳过该会话；
+      // 单个读取瞬时失败只降级该会话（取列表精简与已有快照中较新者）并由退避补读升级，
+      // 其余会话照常落库，绝不让 Promise.all 整体失败或整机停在旧值。
       const hydrated = new Map<string, AgentLike>();
+      const degraded = new Set<string>();
       const listed = [...collected.values()];
-      const agentsApi = daemon.api.agents as typeof daemon.api.agents & { ref?: (id: string) => { refresh?: () => Promise<{ agent?: AgentLike } | null> } };
-      const cursor0 = { next: 0 };
+      const agentsApi = daemon.api.agents as typeof daemon.api.agents & RefreshableAgentsApi;
+      let nextIndex = 0;
       const worker = async (): Promise<void> => {
         for (;;) {
-          const at = cursor0.next++;
+          const at = nextIndex++;
           if (at >= listed.length) return;
+          if (stopped || generation !== listGeneration) return;
           const item = listed[at]!;
-          const handle = typeof agentsApi.ref === "function" ? agentsApi.ref(item.id) : null;
-          if (handle && typeof handle.refresh === "function") {
-            const fresh = await handle.refresh();
-            if (stopped || generation !== listGeneration) return;
-            if (fresh?.agent) hydrated.set(item.id, fresh.agent);
-          } else {
+          if (item.archivedAt || item.status === "closed") {
+            // Archived/closed sessions never need an individual full read.
+            hydrated.set(item.id, item);
+            continue;
+          }
+          if (typeof agentsApi.ref !== "function") {
             // Legacy injected test doubles from before 0.22.3 have no ref(); production
             // PaseoApi always does. Never used against a real daemon.
             hydrated.set(item.id, item);
+            continue;
+          }
+          try {
+            const handle = agentsApi.ref(item.id);
+            if (!handle || typeof handle.refresh !== "function") throw new Error("Agent refresh unavailable");
+            const fresh = await handle.refresh();
+            if (stopped || generation !== listGeneration) return;
+            if (fresh && fresh.agent) hydrated.set(item.id, fresh.agent);
+            // fresh empty/null/without agent: confirmed no longer exists -> skip only this session.
+          } catch (err) {
+            if (stopped || generation !== listGeneration) return;
+            noteRefreshFailure(err);
+            hydrated.set(item.id, chooseFallbackSnapshot(item, agents.get(item.id)));
+            degraded.add(item.id);
           }
         }
       };
@@ -362,6 +557,18 @@ export function createReporter(deps: ReporterDeps) {
         if (delta.kind === "upsert") agents.set(id, delta.agent);
         else agents.delete(id);
       }
+      // R64: reconcile pending re-reads with this committed list. Success, confirmed absence,
+      // archived/closed, or a newer subscription delta clears the retry; only sessions still
+      // carrying a transient-failure fallback are armed (one cancellable backoff chain, no interval).
+      for (const id of [...pendingRefresh.keys()]) {
+        if (!agents.has(id) || deltas.has(id) || !degraded.has(id)) pendingRefresh.delete(id);
+      }
+      for (const id of degraded) {
+        if (deltas.has(id) || !agents.has(id)) continue;
+        pendingRefresh.set(id, { token: ++refreshTokenSeq, baseline: agents.get(id) ?? null });
+      }
+      if (pendingRefresh.size > 0) armRefreshRetryTimer();
+      else settleRefreshRetries();
       if (listFailStreak > 0) {
         log(`Full list recovered after ${listFailStreak} failure(s)`);
         listFailStreak = 0;
@@ -397,6 +604,8 @@ export function createReporter(deps: ReporterDeps) {
     const payload = message.payload as { kind?: string; agent?: AgentLike; agentId?: string } | null;
     if (!payload) return;
     if (payload.kind === "upsert" && payload.agent && typeof payload.agent.id === "string") {
+      // R64: a full subscription upsert is authoritative and newer than any degraded fallback.
+      cancelPendingRefresh(payload.agent.id);
       agents.set(payload.agent.id, payload.agent);
       // G2-RPT-02: record the delta for any in-flight fullList pagination window so its refill
       // replays this newer value instead of overwriting it with a stale page.
@@ -406,6 +615,7 @@ export function createReporter(deps: ReporterDeps) {
       resetSubErrorStreak();
       recompute();
     } else if (payload.kind === "remove" && typeof payload.agentId === "string") {
+      cancelPendingRefresh(payload.agentId);
       // Record even when the agent is not currently known: a stale page must not resurrect it.
       listWindow?.set(payload.agentId, { kind: "remove" });
       // G2-RPT-01 rework (134-A): a valid remove is healthy directory data too.
@@ -600,6 +810,11 @@ export function createReporter(deps: ReporterDeps) {
     removeSettingsListener();
     clearConnectRetry();
     clearSnapshotRetry();
+    if (refreshRetryTimer !== null) timers.clearTimeout(refreshRetryTimer);
+    refreshRetryTimer = null;
+    refreshRetryDelayIndex = 0;
+    pendingRefresh.clear();
+    refreshFailStreak = 0;
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);
     if (heartbeatTimer !== null) timers.clearInterval(heartbeatTimer);
     if (tickTimer !== null) timers.clearInterval(tickTimer);

@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-23`（派单 168 / R64：会话基础状态统一改用 `@getpaseo/protocol/agent-state-bucket` 的官方 `deriveAgentStateBucket`，灵动岛仅保留目标胶囊、同机子会话聚合、告警/去重/显示时长等后置层；目录对账经公开 `ref.refresh()` 取含 `waitingOn`/`pendingPermissions` 的完整快照，不轮询）
+- 最后更新：`2026-12-23`（派单 168 / R64：会话基础状态统一改用 `@getpaseo/protocol/agent-state-bucket` 的官方 `deriveAgentStateBucket`，灵动岛仅保留目标胶囊、同机子会话聚合、告警/去重/显示时长等后置层；目录对账经公开 `ref.refresh()` 取含 `waitingOn`/`pendingPermissions` 的完整快照，不轮询；收尾补齐单会话 refresh 瞬时失败降级与可取消退避补读、已删除/归档/关闭处理、订阅断开自动重建与代报同路径回归）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -225,9 +225,11 @@
   1. 官方六桶 `needs_input/failed/running/waiting/attention/done` 全部有测试；映射集中在 `OFFICIAL_BUCKET_TO_ISLAND`：`needs_input→waiting`、`failed→error`、`running→running`、`waiting→running`（灵动岛无独立等待类别）、`attention→completed`、`done→null`。待审批优先于未读错误，未读错误优先于 running；`failed` 只认 `requiresAttention===true && attentionReason==="error"`。
   2. 官方 `waitingOn` 输入优先于 `backgroundWork.runningCount/count` 回退，与 `getAgentWaitingOn` 一致。父会话本机 running 子会话聚合成运行中；本机 `needs_input` 子会话聚合成待确认；跨主机/归档/关闭/后台/已读 error/完成未读子会话不拉起父。仅上报主会话。
   3. 后置目标胶囊：活跃循环抑制中间完成并保持绿灯；`paused/obstruction/stalled/lastTurn failed|canceled` 停止事实释放 completed；后置层不得覆盖官方 `needs_input/failed`。普通已完成展示时长/退场、告警去重限流仍由 reporter 原有逻辑处理。
-  4. 数据完整性：官方 `agents.list({subscribe})` 的 `agent_update.upsert` 是完整 `AgentSnapshotPayload`；分页 `AgentListItemPayload` 缺 `pendingPermissions/metadata`，故 fullList 对每个条目经公开 `PaseoAgentHandle.refresh()` 取完整快照，缺失/已删除条目跳过；不新增轮询定时器。订阅断开而主机仍在线时，回退对账重新取完整快照并自动重建订阅，旧 running 不得滞留。
-  5. 代报主机（relayHosts）同样经该主机完整快照按官方桶判定，仍写目标主机 sensor slug，`reporter` 为写入方本机 serverId。
-  6. 显示变化均为修正或官方对齐：旧 `status="error"` 即使已读/原因 finished 也报错 → 官方仅未读 error 为 failed（失去注意力后 done）；`initializing` 自行报 running → 官方 done；`closed + waitingOn>0` 自行不上岛 → 官方 waiting 桶映射 running；`requiresAttention=true` 但原因非 finished（如 null）旧不上岛 → 官方 attention 映射 completed；`attentionReason=permission` 即使 `requiresAttention=false` 旧不算待审批 → 官方 needs_input。文本/图标枚举未改。
+  4. 数据完整性：官方 `agents.list({subscribe})` 的 `agent_update.upsert` 是完整 `AgentSnapshotPayload`；分页 `AgentListItemPayload` 缺 `pendingPermissions/metadata`，故 fullList 对每个未归档/未关闭条目经公开 `PaseoAgentHandle.refresh()` 取完整快照；已归档或 `status="closed"` 条目不必逐个读取，直接按列表字段（随后被主会话过滤排除）；refresh 返回空/无 agent 即确认已不存在，只跳过该会话并清除其旧快照，不安排补读；不新增轮询定时器。
+  5. 单会话 refresh 容错（派单 168 收尾）：任一会话在列表与读取之间被删除或单次读取抛错，不得让 `Promise.all` 整体失败、不得让整机停在旧值、不得静默丢掉仍存在的会话。瞬时失败只降级该会话：取列表精简数据与已有缓存快照中 `updatedAt` 较新者交给官方函数（时间相同/缺失时优先完整快照），其余会话照常按成功读取更新；降级会话随后由唯一可取消的退避补读链经同一公开 `ref.refresh()` 重读（2s→5s→10s→30s 封顶重复），拿到完整快照即升级并停表，不永久停在精简数据；`stop()` 清空全部补读定时器且之后零 refresh/零迟到上报；订阅完整 upsert/remove、后续 fullList 成功或确认删除/归档/关闭均取消对应补读；只有失败期间存在一次性 timeout，不新增常驻轮询间隔。
+  6. 订阅断开恢复：目录订阅 error 后旧订阅释放、保留最近已知状态；主机仍在线时下一次回退 tick 先经完整快照对账恢复最新状态（旧 running 不滞留），到重订阅退避时刻自动重建新订阅并继续接收 upsert，无需人工操作或进程重启。
+  7. 代报主机（relayHosts）同样经 `relay-manager` 为远端主机创建同一 `createReporter`，走同一官方桶判定、同一公开 `ref.refresh()` 完整快照及同一补读容错路径，仍写目标主机 sensor slug，`reporter` 为写入方本机 serverId，`hostLabel` 用配置显示名。
+  8. 显示变化均为修正或官方对齐：旧 `status="error"` 即使已读也报错 → 官方仅未读 error（`requiresAttention=true && attentionReason="error"`）为 failed，已读后 done 退出灵动岛；`status="error"` 且未读原因 finished → 官方 attention 显示 completed；`initializing` 自行报 running → 官方 done 不上岛（带未读完成提醒时按官方 attention 显示 completed）；等待子会话/后台工作（`waitingOn>0`）→ 官方 waiting 桶仍映射 running（显示不变）；`paused:true`/obstruction/停摆等显式停止事实优先于残留旧 `loop.state="running"`，释放 completed；`requiresAttention=true` 但原因非 finished（如 null）旧不上岛 → 官方 attention 映射 completed；`attentionReason=permission` 即使 `requiresAttention=false` 旧不算待审批 → 官方 needs_input；已读 error 但仍在等待后台工作 → 官方 waiting 映射 running。分类器层 `closed + waitingOn>0` 映射 running，但主会话过滤器仍排除 closed，实际快照不上岛。文本/图标枚举未改。
 - 验证级别：`auto`（隔离单测、官方函数逐桶对照、假 SDK 完整/精简载荷与回退；真实主机部署/运行未执行）
 - 自动化验证：
   - `tests/r64-official-state.test.mjs` :: `R64-01 官方每个桶及完整优先级：classify只经 deriveAgentStateBucket 与集中映射表`
@@ -236,6 +238,21 @@
   - `tests/r64-official-state.test.mjs` :: `R64-04 完整快照：分页精简 entry 缺 pendingPermissions，经公开 ref.refresh 补齐后才判官方桶；订阅推送不轮询`
   - `tests/r64-official-state.test.mjs` :: `R64-05 订阅断开而主机仍在线：fallback 对账用完整快照自动恢复并重建订阅，不停在旧的 running`
   - `tests/r64-official-state.test.mjs` :: `R64-06 代报主机：远端 server_id/slug 由本机插件作为 writer 上报，远端完整快照同样经官方桶判定`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-07 refresh 瞬时失败：失败会话先用精简数据，其余会话照常更新为完整状态；退避补读升级完整快照`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-08 refresh 返回空=确认已删除：只跳过该会话并清除旧快照，其余照常更新，不为它安排补读`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-09a refresh 失败时保留已有更新完整快照：较旧精简 running 不覆盖较新完整待审批 waiting；补读恢复最新`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-09b refresh 失败但列表精简项更新：取较新的精简状态，不被已有较旧完整快照拖回`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-10 补读退避 2s→5s→10s→30s 封顶并自动恢复；成功后停表，不新增常驻轮询`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-11 stop() 取消待补读退避并清空全部定时器，停止后不再 refresh 或上报`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-12 订阅完整 upsert 取消该会话待补读并立即采用新完整快照`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-13 已归档与已关闭会话不逐个 refresh：仅活跃会话取完整快照并计入`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-14 订阅断开而主机仍在线：回退对账先恢复完整状态，到退避时刻自动重建订阅并继续接收推送`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-15 relayHosts 代报经 relay-manager 与主流程同一 createReporter：同一官方判定与同一完整快照刷新`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-16 用户可见修正：已读错误不再显示“出错”，灵动岛为空且不发告警`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-17 用户可见修正：initializing 初始化中不上岛（不再自行当作运行中）`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-18 显示核对：等待子会话（官方 waiting 桶）显示为运行中`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-19 用户可见修正：暂停的目标优先于残留旧 loop 字段，释放已完成而不是运行中`
+  - `tests/r64-refresh-resilience.test.mjs` :: `R64-20 其余官方对齐变化：attention(null)→completed、permission 原因→waiting、已读 error 仍在等待→running`
 
 ## 非目标与显式取舍
 
@@ -246,7 +263,7 @@
 
 ## 需求变更记录
 
-- `2026-12-23`（派单 168 / R64，基线 `origin/dev` `b18abf1` / v0.1.18，新分支 `feat/official-state`，仅推功能分支不发版）：`server/classify.ts` 删除自写权限/错误/运行/等待优先级，改调官方 `deriveAgentStateBucket` 并集中 `OFFICIAL_BUCKET_TO_ISLAND`；`waitingCount` 复用官方 `getAgentWaitingOn`；保留目标胶囊与同机子会话后置层（显式暂停/受阻/停摆优先于残留 loop）。`server/reporter.ts` fullList 经公开 `ref.refresh()` 补齐完整 `pendingPermissions/metadata`，订阅断开由既有 fallback 对账完整恢复并重建。新增 `tests/r64-official-state.test.mjs` 6 条，更新受官方语义影响的 classify/r42/fix73b 旧断言；同步三份共享母版（check-docs、check-host-compile、local-daemon-connection）。
+- `2026-12-23`（派单 168 / R64，基线 `origin/dev` `b18abf1` / v0.1.18，新分支 `feat/official-state`，发版 v0.1.19）：`server/classify.ts` 删除自写权限/错误/运行/等待优先级，改调官方 `deriveAgentStateBucket` 并集中 `OFFICIAL_BUCKET_TO_ISLAND`；`waitingCount` 复用官方 `getAgentWaitingOn`；保留目标胶囊与同机子会话后置层（显式暂停/受阻/停摆优先于残留 loop）。`server/reporter.ts` fullList 经公开 `ref.refresh()` 补齐完整 `pendingPermissions/metadata`；收尾加固：已归档/已关闭不逐个读取，确认 refresh 返回空只跳过该会话，单会话瞬时失败按 `updatedAt` 取列表精简与已有快照较新者降级（`chooseFallbackSnapshot`），其余会话照常落库，唯一可取消退避补读链 `REFRESH_RETRY_DELAYS_MS=2s/5s/10s/30s` 成功后升级完整快照并停表，`stop()`/订阅 upsert·remove/后续成功对账取消，不新增常驻 interval；订阅断开期间回退对账用完整快照恢复并在退避到点自动重建；`relay-manager` 为远端主机创建的仍是同一 `createReporter`，同一判定/完整快照/容错路径。新增 `tests/r64-refresh-resilience.test.mjs` 15 条，在旧代码 b18abf1 临时树先跑红：14 红 1 绿（唯一绿为等待子会话显示运行中，属既有行为核对），新代码定向 15/15 绿；原 `r64-official-state.test.mjs` 6 条保留并绿。更新受官方语义影响的 classify/r42/fix73b 旧断言；同步三份共享母版（check-docs、check-host-compile、local-daemon-connection）。证据 `artifacts/self-check-133/fix-154/evidence-168/`（不入 Git）。
 - `2026-12-23`（派单 154-B 发版前置，基线 dev `988d41f`，独立提交，仅推 dev 不发版不改版本号）：本机宿主已为 `0.22.3`，按 `check-host-compile` 依赖/宿主对齐要求，将 `package.json` 中既有 `@getpaseo/*` 精确升级——runtime `dependencies.@getpaseo/client`、`devDependencies.@getpaseo/plugin` 均 `0.22.2→0.22.3`；`package-lock.json` 同步 root pins、integrity/resolved 及传递 `@getpaseo/protocol`、`@getpaseo/relay` `0.22.3`。`paseo-plugin.json requirements.paseo` 保持 `>=0.22.2`，不改版本号/tag/main、不动 `scripts/` 母版、历史记录中的旧版本叙述保留。现时态 `OVERVIEW.md` 能力与边界 SDK pin 同步 `0.22.3` 并在 Unreleased 入档。实跑 `npm run typecheck` PASS；`npm run build:check` PASS：`[check-host-compile] PASS host=0.22.3 installedSdk=0.22.3 id=paseo-island-reporter clientBytes=0 serverBytes=4903614 compileMs=16428`。证据 `fix-154/evidence-b/reporter-sdk-0223-typecheck.log`、`reporter-sdk-0223-build-check.log`、`reporter-sdk-0223-{client,plugin}-install.log`。
 - `2026-12-23`（派单 154-B，基线 dev `e3f6772` / v0.1.17，只改 paseo-island-reporter，先红后绿，仅推 dev 不发版不改版本号）：`server/classify.ts readActiveUnstalledGoal` 在保留旧 `loop` 规则不变的前提下同时识别新版事实：`paused===true`/存在 `obstruction`/lastTurn `failed|canceled` 且非 `interruptedBySwitch` 判已停返回 null，使带 finished 提醒的已暂停/已停目标立即释放 completed；lastTurn completed 且未停按是否已有续跑意图/切换资格映射 waiting/resuming，interruptedBySwitch 中断映射 resuming，继续拦截中间完成提醒；新鲜草稿与无 lastTurn 保持旧降级口径。新增 `tests/sw-goal-fixture.mjs` 直接运行待发版工作台真实 `GoalEngine` 输出九场景文档至 `tests/fixtures/session-workbench-goal-docs.json`；新增 `tests/session-workbench-goal-contract.test.mjs` 7 条（红基线 `fix-154/evidence-b/reporter-goal-red.log`：5 红 2 绿，旧实现 paused/stopped 永远 running、completed 新文档未识别；修复后 `reporter-goal-green1.log` 7/7 绿），运行期重生成夹具对照作跨仓字段漂移守卫；`fix73b`/`classify`/`transitions`+新测试定向 55/55、`npm run typecheck` 通过，完整门禁留 release.mjs。同步 REQ-11 与测试绑定；本仓无 CHANGELOG.md，按既有约定更新 OVERVIEW「Unreleased / 版本说明」及目标模式判定段落。
 - `2026-12-23`（派单 146-A，RPT 小返工，基线 dev `773946f` / v0.1.17，只改 paseo-island-reporter，先红后绿，仅推 dev 不发版）：`server/log-hygiene.ts createSdkLogger` 的节流由“按级别共用连续计数”改为“级别 + 稳定消息键”独立计数（首条 + 每第 10 次）。有 `msg` 取归一后的稳定消息（共享脱敏路径/凭据/邮箱，UUID/时间折叠，不含 Error 正文/完整格式化行）；无 `msg` 只取错误名/错误码，不含 message 中的路径/时间/编号。键表默认上限 64（`maxKeys` 可注入），Map 插入序实现 LRU，每次命中续命、超限淘汰最久未用，淘汰后重现重新从首次计数。修复前红基线 `fix-146/red-baseline-146a.log` 5 例中 KEY1/3/4/5 失败（A 连报 3 次吞掉 B 首次、无键表上限、无 msg 的回退错误码新键被吞），修复后定向 14/14 全绿；同步 REQ-08 验收第 6 条与 5 条测试绑定，未改共享脱敏母版、未运行 sync-gates --apply。
