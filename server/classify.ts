@@ -7,6 +7,15 @@ import {
   type WorkspaceStateBucket,
 } from "@getpaseo/protocol/agent-state-bucket";
 import { SESSION_WORKBENCH_GOAL_CONTRACT } from "../shared/session-workbench-goal-contract.generated.ts";
+import { hasPendingUserChoices } from "./pending-choices.ts";
+
+export {
+  SESSION_WORKBENCH_CHOICES_METADATA_KEY,
+  summarizePendingChoices,
+  hasPendingUserChoices,
+  pendingChoicesSummary,
+} from "./pending-choices.ts";
+export type { PendingChoicesSummary } from "./pending-choices.ts";
 
 /**
  * R64：会话基础状态只调用 Paseo 官方（锁定 SDK 0.22.4）deriveAgentStateBucket。
@@ -202,6 +211,13 @@ export interface ClassifyContext {
 }
 
 export function classifyState(agent: AgentLike, context?: ClassifyContext, now: number = Date.now()): IslandState | null {
+  // R50 (dispatch 187): an unanswered, unresolved, unexpired session-workbench choice card on a
+  // top-level main session is the highest island priority — orange "waiting" — over running,
+  // waitingOn > 0, active goal green, unread error and completed. It shares the top priority of
+  // official needs_input and drives the existing waiting alert transition. Once submitted,
+  // resolved/withdrawn, expired, archived or absent the original v0.1.20 classification below
+  // applies unchanged. Child sessions are rejected inside hasPendingUserChoices (isMainSession).
+  if (hasPendingUserChoices(agent, now)) return "waiting";
   const bucket = officialStateBucket(agent);
   const base = OFFICIAL_BUCKET_TO_ISLAND[bucket];
   // 1) 官方最高的两类（待审批、未读错误）以及无活跃基础态直接决定；

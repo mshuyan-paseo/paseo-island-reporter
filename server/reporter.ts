@@ -11,6 +11,7 @@ import { buildSnapshotAttributes } from "./payload.ts";
 import { hostSlug } from "./slug.ts";
 import { SessionTracker } from "./transitions.ts";
 import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
+import { pendingChoicesSummary } from "./pending-choices.ts";
 
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
@@ -21,6 +22,12 @@ export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
 export const CONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
 /** R64: single-session full-snapshot re-reads after a transient refresh failure (last value repeats). */
 export const REFRESH_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
+/**
+ * R50: largest single setTimeout delay we ever hand to the host (2^31 - 1 ms, the 32-bit signed
+ * timer limit). Pending choice deadlines beyond this are armed as bounded chunks and re-evaluated
+ * when each chunk fires, so a long TTL can never overflow setTimeout into an immediate 1ms loop.
+ */
+export const CHOICES_EXPIRY_MAX_DELAY_MS = 2_147_483_647;
 
 type RefreshResult = { agent?: AgentLike | null } | null | undefined;
 interface RefreshableAgentsApi {
@@ -136,6 +143,8 @@ export function createReporter(deps: ReporterDeps) {
   let connectAttempt = 0;
   let heartbeatTimer: unknown = null;
   let tickTimer: unknown = null;
+  /** R50: single instance-level timer targeting the earliest pending choice-card expiry. */
+  let choicesExpiryTimer: unknown = null;
   let nextResubAt = 0;
   let resubDelay = 5000;
   let warnedDisabled = false;
@@ -306,6 +315,55 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
+  function clearChoicesExpiryTimer(): void {
+    if (choicesExpiryTimer !== null) {
+      timers.clearTimeout(choicesExpiryTimer);
+      choicesExpiryTimer = null;
+    }
+  }
+
+  /**
+   * R50: scan the current agents for the earliest pending choice-card deadline across all
+   * top-level main sessions. Child/background/archived/closed sessions yield zero through
+   * pendingChoicesSummary, so they never arm the timer. Both the local reporter and every relayed
+   * reporter share this same instance-level path (their agents come from full snapshots carrying
+   * metadata).
+   */
+  function earliestPendingChoicesExpiry(atNow: number): number | null {
+    let earliest: number | null = null;
+    for (const agent of agents.values()) {
+      const summary = pendingChoicesSummary(agent, atNow);
+      if (summary.count === 0 || summary.earliestExpiresAt === null) continue;
+      if (earliest === null || summary.earliestExpiresAt < earliest) earliest = summary.earliestExpiresAt;
+    }
+    return earliest;
+  }
+
+  /**
+   * R50: (re)arm the one lightweight timer for the earliest active card expiry. Called after every
+   * recompute so new cards, submissions, withdrawals, removals and deadline changes refresh or
+   * clear it. The delay is bounded to CHOICES_EXPIRY_MAX_DELAY_MS; a chunk that fires while
+   * cards are still pending simply recomputes and re-arms for the remaining time.
+   */
+  function scheduleChoicesExpiry(): void {
+    clearChoicesExpiryTimer();
+    if (stopped) return;
+    const atNow = now();
+    const earliest = earliestPendingChoicesExpiry(atNow);
+    if (earliest === null) return;
+    const remaining = earliest - atNow;
+    if (!Number.isFinite(remaining)) return;
+    const delay = Math.max(1, Math.min(remaining, CHOICES_EXPIRY_MAX_DELAY_MS));
+    choicesExpiryTimer = timers.setTimeout(() => {
+      choicesExpiryTimer = null;
+      if (stopped) return;
+      // Deadline (or a bounded chunk) reached with no agent_update required: recompute at the
+      // current time and, when the visible state changed, report it immediately instead of
+      // waiting for a debounce/heartbeat. Still-pending chunks just re-arm in recompute().
+      recompute(true);
+    }, delay);
+  }
+
   function scheduleSnapshot(): void {
     clearSnapshotRetry();
     snapshotRetryAttempt = 0;
@@ -328,7 +386,7 @@ export function createReporter(deps: ReporterDeps) {
     void postSnapshot();
   }
 
-  function recompute(): void {
+  function recompute(immediateOnChange = false): void {
     if (stopped) return;
     const result = tracker.reconcile([...agents.values()], now(), serverId || undefined);
     currentSessions = result.sessions;
@@ -339,8 +397,12 @@ export function createReporter(deps: ReporterDeps) {
       flushImmediately();
     } else {
       prunePendingAlerts();
-      if (result.changed) scheduleSnapshot();
+      if (result.changed) {
+        if (immediateOnChange) flushImmediately();
+        else scheduleSnapshot();
+      }
     }
+    scheduleChoicesExpiry();
     if (!canReport() && !warnedDisabled) {
       warnedDisabled = true;
       log("Reporting idle: enabled/haUrl/haToken/serverId not all set");
@@ -791,6 +853,7 @@ export function createReporter(deps: ReporterDeps) {
 
   async function start(): Promise<void> {
     firstListSucceeded = false; // G1-10: every start begins with no known count
+    clearChoicesExpiryTimer();
     serverId = await readServerId();
     slug = serverId ? hostSlug(serverId) : "";
     reporterId = deps.reporterServerId?.trim() || serverId;
@@ -809,6 +872,7 @@ export function createReporter(deps: ReporterDeps) {
     firstListSucceeded = false; // G1-10: stop drops the known-count gate with the rest of the state
     removeSettingsListener();
     clearConnectRetry();
+    clearChoicesExpiryTimer();
     clearSnapshotRetry();
     if (refreshRetryTimer !== null) timers.clearTimeout(refreshRetryTimer);
     refreshRetryTimer = null;

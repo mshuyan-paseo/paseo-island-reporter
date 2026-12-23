@@ -1,7 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
-- 最后更新：`2026-12-24`（派单 179：`paseo-island-reporter v0.1.20` 零绕过发版，配套 `session-workbench v0.4.0` 正式版 `744313a`；跨仓夹具/生成契约 provenance 由 `974973d` 刷新为 `744313a`（归一化后 0 叶子差异，16 场景+1 兼容向量+契约判定值零变化）；SDK 精确 Paseo `0.22.4`，插件自身版本 `0.1.20`）
+- 最后更新：`2026-12-24`（派单 187：R50 待确认卡片最高优先级 `waiting` 与到期自动退场，仅功能分支 `feat/r50-pending-choices-island`（基线 `origin/main` `0db7356` / `v0.1.20`），插件自身版本保持 `0.1.20`、SDK 保持 Paseo `0.22.4`；上一发版派单 179 记录保留于需求变更记录）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -284,6 +284,49 @@
   - `tests/session-workbench-goal-contract.test.mjs` :: `R57第三轮 R6 超期重试计划：工作台 unknown(turn_unknown) 与岛同一小时宽限边界释放`
   - `tests/session-workbench-goal-contract.test.mjs` :: `R57第三轮 R6 旧 running@max：工作台真实解析为 unknown/不续跑，岛释放而不是永久 running`
 
+### REQ-14：R50 待确认卡片最高优先级等待与到期自动退场（派单 187）
+
+- 状态：`active`
+- 来源：用户定稿 R50（派单 187，2026-12-24，基线 `origin/main` `0db7356` / `v0.1.20`；与 `session-workbench` 派单 184、`remote-workspaces-sidebar` 派单 186 共享唯一权威元数据键 `agent.metadata["session-workbench-choices"]`，本仓常量 `SESSION_WORKBENCH_CHOICES_METADATA_KEY`）。
+- 原始需求：当任意顶层主会话在 `session-workbench` 存在未回答的待确认卡片时，无论该会话当前是 `running`、`waitingOn > 0`、`attention`、`idle` 还是处于目标模式，灵动岛均必须最高优先级显示橙色待确认（`waiting`）；用户提交（含 `sendFailed: true`）、Agent 主动撤回/标已解决或卡片超过 `expiresAt` 过期后立刻退场恢复原状态；子会话绝不污染灵动岛或聚合提升父会话；到期后即使没有任何新 `agent_update` 事件也能自动重算并上报退出橙色；跨主机代报（`relayHosts`）经 `agents.list` 完整快照同样支持；插件停止/dispose 彻底清理定时器无泄漏。
+- 验收场景与真实宿主契约：
+  1. 防御性只读纯函数 `summarizePendingChoices(rawMetadataValue, now)` / `hasPendingUserChoices(agent, now)`（`server/pending-choices.ts`，并从 `server/classify.ts` 再导出）：仅顶层主会话（`isMainSession(agent)`）生效；文档须为非空对象、`doc.archivedAt == null`、`doc.cards` 为对象，逐卡收集同时满足 `card.submission == null`、`card.resolved == null`、`typeof card.expiresAt === "number" && Number.isFinite(card.expiresAt) && card.expiresAt > now` 的待确认卡，返回 `{ count, earliestExpiresAt }`。缺字段/畸形/异常 getter 防御降级为零且零崩溃；`archivedAt != null`、`status === "closed"`、background、子会话信号（`parentAgentId` / `paseo.parent-agent-id` / `paseo.parent-server-id`）、非有限或非数字 `expiresAt` 均不计。
+  2. `classifyState(agent, context?, now?)` 在最前优先检查 `hasPendingUserChoices(agent, now)`：为真直接返回 `"waiting"`，压过 `running`、`waitingOn > 0`、目标模式活跃绿灯、未读 `error` 与 `completed`（与官方 `needs_input` 同级最高优先），并经既有 `SessionTracker` transition 驱动 waiting 告警令牌；为假（已提交、已撤回/标已解决、已过期、已归档、无键或损坏）完全回退原 `v0.1.20` 分类逻辑零回归。
+  3. 提交语义：多张卡中答完 1 张仍剩 1 张保持 `"waiting"`；全部提交后即使某张 `sendFailed === true` 也因已有 `submission` 对象而立刻退回原状态；`resolved` 为 `withdrawn` / `answered_in_chat` / `superseded` 等任意非空值立刻退回原状态。
+  4. 到期边界：`expiresAt === now` 即过期立即退场（严格 `expiresAt > now` 才算待确认）；`NaN` / `±Infinity` / 字符串 / null / 缺字段绝不占橙色。
+  5. 子会话隔离：携带待确认元数据的子会话（`parentAgentId`、`paseo.parent-agent-id`、`paseo.parent-server-id` 标签任一信号）既不自己上岛为 `waiting`，也不把父会话提升为 `waiting` 或产生告警；`transitions.ts` 仍只聚合既有的本机子会话 `pendingPermissions`（官方 `needs_input`），不聚合 choices 元数据。
+  6. 到期自动退场定时器（`server/reporter.ts` `createReporter` 实例级）：每次 `recompute` 后扫描当前 `agents` 中顶层主会话的最早 `earliestExpiresAt`，仅维护一个轻量 `choicesExpiryTimer`；有活跃待确认卡时按剩余毫秒数设置/刷新，单次延迟上限 `CHOICES_EXPIRY_MAX_DELAY_MS = 2147483647`（32 位 `setTimeout` 安全上界）分段，超长 TTL 到点分片重算并续排剩余；到期回调无新事件也触发 `recompute(true)`，状态变化立即快照上报退出 `"waiting"`；提交/撤回/归档/移除或重新计算后自动清除或重排；`start()`/`stop()` 彻底清理，`stop()` 后零回调零迟到写入。本机与 `relayHosts` 每个代报实例均走同一 `createReporter` 路径，无需独立定时器。
+  7. 发送集成：运行中主会话从 running 变为带待确认卡时，`SessionTracker` 产生 `running -> waiting` 告警转换，reporter 立即取消去抖并在单快照中携带非空 `alert_token` 与 `state: "waiting"`；提交/撤回/归档后快照恢复原状态（普通变化走既有 1s 去抖）；到期由定时器立即上报恢复 running。
+  8. 跨主机代报：`relayHosts` 实例经 `agents.list` 完整快照读取远端主会话 `metadata`，同样把远端待确认主会话写为 `waiting` 到目标 slug（`host_label` 为配置显示名、`reporter` 为写入方本机 serverId），到期自动恢复；远端子会话的 choices 元数据同样不进入代报快照。
+- 验证级别：`auto`
+- 自动化验证：
+  - `tests/r50-pending-choices.test.mjs` :: `R50 contract: metadata key constant and pure helpers are exported`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 summarizePendingChoices counts only unanswered unexpired cards and reports earliest expiry`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 summarizePendingChoices defensive: malformed, missing and hostile shapes degrade to zero without throwing`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 hasPendingUserChoices is true only for top-level main sessions with active cards`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: pending choices turns idle/done main session into waiting`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: pending choices outranks running`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: pending choices outranks waitingOn > 0`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: pending choices outranks unread error`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: pending choices outranks completed attention`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: pending choices outranks active goal mode green light`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: submitting one of two cards keeps waiting; submitting all (including sendFailed) restores original state immediately`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: agent resolved withdrawn/answered_in_chat/superseded restores original state immediately`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: expired cards (expiresAt <= now or non-finite/non-numeric) never hold waiting`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: archived doc or closed/archived session with pending cards never reports waiting and degrades safely`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 classify: malformed or missing choices metadata restores original classification without throwing`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 children: child with choices metadata never enters island under parentAgentId, parent-agent-id or parent-server-id labels`
+  - `tests/r50-pending-choices.test.mjs` :: `R50 children: child choices metadata does not escalate the parent to a waiting alert while real pendingPermissions rollup still works`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 reporter: pending choices on a running main session raises an immediate waiting alert snapshot`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 reporter: submitting one of two cards keeps waiting; submitting all (including sendFailed) restores running in the snapshot`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 reporter: agent resolved and archived pending choices both leave waiting on the next update`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 timer: single expiry timer tracks the earliest pending card across sessions and re-arms on submit/resolve`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 timer: expiry beyond the 32-bit setTimeout range is armed in bounded chunks`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 timer: real timer expiry with no new events recomputes and reports exit from waiting`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 timer: stop/dispose clears the expiry timer with zero leaks and zero late reports`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 relay: relayed host pending choices is reported as waiting on the target sensor and expires automatically`
+  - `tests/r50-expiry-timer.test.mjs` :: `R50 relay: remote child choices metadata never enters the relayed snapshot or escalates its parent`
+
 ## 非目标与显式取舍
 
 - 不单独发 `/api/events/paseo_island_transition`：告警令牌随快照单请求原子送达，避免跨 HA 去抖窗口连推两次。
@@ -293,6 +336,7 @@
 
 ## 需求变更记录
 
+- `2026-12-24`（派单 187，R50 灵动岛消费接入待确认卡片最高优先级与到期自动退场；独占 worktree `C:\ai-work\island-r50`，分支 `feat/r50-pending-choices-island`，基线 `origin/main` `0db7356b11754cac47edb39303f172c4d8abba69` / `v0.1.20`，仅普通推送功能分支，不合 dev/main、不发版、不打 tag、不安装主机，插件版本保持 `0.1.20`、SDK 保持 `0.22.4`）：先读 `REQUIREMENTS.md`、`server/classify.ts`/`filter.ts`/`agent-fields.ts`/`transitions.ts`/`reporter.ts`/`relay-manager.ts` 及 `session-workbench` 权威 `shared/choices.ts` 后写出 26 条 R50 自动化用例；旧生产代码红基线 `artifacts/self-check-133/fix-187/red-r50-island.log` 为 24 红 2 绿（仅两条纯防御性负向守卫在旧代码上天然通过，其余最高优先级、提交/撤回/归档/过期、真实定时器到期与清理、代报均失败）。实现：新增 `server/pending-choices.ts`（唯一常量 `SESSION_WORKBENCH_CHOICES_METADATA_KEY`、防御性只读 `summarizePendingChoices`/`pendingChoicesSummary`/`hasPendingUserChoices`）；`server/classify.ts` 在 `classifyState` 最前优先判 `hasPendingUserChoices` → `"waiting"` 并再导出契约；`server/reporter.ts` 新增实例级单一定时器 `choicesExpiryTimer`（`scheduleChoicesExpiry`/`clearChoicesExpiryTimer`/`earliestPendingChoicesExpiry`，`CHOICES_EXPIRY_MAX_DELAY_MS=2147483647` 有界分片，`recompute(true)` 到期立即重算上报，`start`/`stop` 清理）；`transitions.ts`、`filter.ts`、`relay-manager.ts`、`index.server.ts` 零改动（子会话隔离与代报复用既有同一 `createReporter` 路径）。新增 `tests/r50-pending-choices.test.mjs` 17 条与 `tests/r50-expiry-timer.test.mjs` 9 条，修复后定向 26/26 全绿；同步 REQ-14、测试绑定与 OVERVIEW `### Unreleased`。全套门禁经 `suite-lock.mjs` 零绕过，证据 `artifacts/self-check-133/fix-187/gates-r50-island.log`（不入 Git）。
 - `2026-12-24`（派单 179，`paseo-island-reporter v0.1.20` 零绕过发版，配套 `session-workbench v0.4.0`）：发版前核实 `origin/main`/`origin/dev`=`2bde72e`（v0.1.19）、`C:\ai-work\r57` 只读 HEAD=`744313a`（tag v0.4.0）；以 `SESSION_WORKBENCH_ROOT=C:\ai-work\r57` 先试生成对照 `33e93a8` 夹具：原始差异仅 19 处来源标签，归一化后 0 叶子差异，`shared/goal` 契约/16 场景/1 兼容向量判定值零变化；执行 `--update` 后 provenance/source 统一为 `paseo-session-workbench 744313a …`。插件版本由 `scripts/release.mjs 0.1.20` 统一升至 `0.1.20`（package.json、package-lock.json、paseo-plugin.json、shared/version.ts、OVERVIEW 版本标题），SDK 保持 Paseo `0.22.4`、`requirements.paseo` 保持 `>=0.22.2`；全套门禁经 `suite-lock.mjs` 零绕过执行，证据 Git 外 `artifacts/self-check-133/fix-154/evidence-168/release-v0120.log`；合 dev/main、附注标签 `v0.1.20` 并普通原子推送，不在发版流程安装任何主机，四机滚动上线由主控协调。
 - `2026-12-23`（派单 175，分支 `feat/r57-retry-plan-v0119`，骨架仍为 `origin/main` `2bde72e` / v0.1.19，仅推功能分支不合 dev/main、不发版、不打标签、不升级主机插件）：公司-pc 及全部四台主机已升级 Paseo 0.22.4；`package.json` runtime `dependencies.@getpaseo/client`、`dependencies.@getpaseo/protocol` 与 dev `@getpaseo/plugin` 精确由 0.22.3→0.22.4，`package-lock.json` 由 npm 解析同步 root pins、`client/plugin/protocol/relay` 四包 version/resolved/integrity 与依赖/peer 字段为 0.22.4（传递 `@getpaseo/relay` 同步 0.22.4），插件版本保持 0.1.19、`requirements.paseo` 保持 `>=0.22.2`。`C:\ai-work\r57` 推进至最终待放行 `974973d`：刷新前以 `SESSION_WORKBENCH_ROOT=C:\ai-work\r57` 生成并与 `de122d2` 夹具比对，原始差异仅 19 处来源标签（producer/source/16 场景 provenance/兼容向量），归一化提交号后 **0 叶子差异**，16 场景+1 兼容向量+生成契约判定值零变化；执行 `node tests/sw-goal-fixture.mjs --update` 后来源统一为 `paseo-session-workbench 974973d …`，跨仓守卫 18/18 绿。完整门禁日志 `artifacts/self-check-133/fix-154/evidence-168/r57-0224-gates.log`（不入 Git）。
 - `2026-12-23`（R57 配套最终刷新，分支 `feat/r57-retry-plan-v0119`，基线发版骨架仍为 `origin/main` `2bde72e` / v0.1.19，仅推功能分支不合 dev/main 不发版）：`C:\ai-work\r57` 已更新至合并 v0.3.3 后的最终 R57 整改提交 `26e387e`；以 `SESSION_WORKBENCH_ROOT=C:\ai-work\r57` 先试生成对照 `747df95` 已提交夹具，16 场景+1 兼容向量及生成契约判定值逐字段一致（`shared/goal` 契约/行为无变化，`contract.swRoot` 与 `provenance` 外零差异）。将 `tests/sw-goal-fixture.mjs` 的旧硬编码 `92b8aee` 改为 `resolveWorkbenchRevision(swRoot)` 动态读取实际 worktree `git rev-parse --short=7 HEAD`，同步 producer/source/场景 provenance/兼容向量/生成契约/测试标题与文档（测试标题改为通用“当前 session-workbench 引擎”避免再写死提交号）；重新 `--update` 后所有来源标注为 `26e387e`，生成契约模块 `source` 同步为 `26e387e`，归一化提交号后夹具与生成模块同 `747df95` 完全一致。契约守卫运行时新生成与提交夹具/生成模块零差异；待 `105ec3ec` 终审放行后与工作台一起发版（若最终工作台 HEAD 再推进只需重跑 `--update`，provenance 自动跟随）。
