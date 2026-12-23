@@ -241,11 +241,14 @@ test('R57 重试已发出：真实受理后的 failed+continuationIntent 视为�
   assert.deepEqual(readActiveUnstalledGoal(finished(doc), now), { loopState: 'resuming' });
   assert.equal(classifyState(finished(doc), undefined, now), 'running', '已发出的重试不能被上一回合 failed 当成已停');
   assert.equal(classifyState(plainIdle(doc), undefined, now), 'running');
-  // 契约：sentAt 缺省表示已写意图但发送结果尚未落定，仍是活跃续跑中（隔离真实文档去掉一个可选字段）。
+  // R57第四轮 E/T5：从已受理记录仅去掉 sentAt 得到真实 d472 无正文崩溃形状；统一迁为 delivery_unknown，岛释放活跃占位。
   const pending = clone(doc);
   delete pending.continuationIntent.sentAt;
-  assert.deepEqual(readActiveUnstalledGoal(finished(pending), now), { loopState: 'resuming' });
-  assert.equal(classifyState(finished(pending), undefined, now), 'running');
+  assert.equal(pending.continuationIntent.messageId.length > 0, true);
+  assert.equal(pending.continuationIntent.text, undefined);
+  assert.equal(pending.continuationIntent.action, undefined);
+  assert.equal(readActiveUnstalledGoal(finished(pending), now), null);
+  assert.equal(classifyState(finished(pending), undefined, now), 'completed');
   // 畸形/空意图没有续跑资格：failed 且无有效意图仍是已停，释放 finished。
   for (const breakIntent of [
     intent => { delete intent.key; },

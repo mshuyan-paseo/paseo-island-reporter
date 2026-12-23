@@ -92,7 +92,9 @@
         "continuationCount": 0,
         "lastContinuedTurnId": null,
         "origin": "user",
-        "noProgressCount": 0
+        "noProgressCount": 0,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000
       }
     },
     {
@@ -113,6 +115,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "paused": true
@@ -136,6 +140,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -168,6 +174,8 @@
           "outcome": "completed",
           "at": 4070908800000
         },
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "continuationIntent": {
           "key": "u1",
@@ -204,6 +212,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -233,6 +243,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -262,6 +274,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -294,6 +308,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -349,6 +365,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -403,6 +421,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -458,6 +478,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -513,6 +535,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {
@@ -575,6 +599,8 @@
           "code": "ECONNRESET",
           "at": 4070908800000
         },
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "continuationIntent": {
           "key": "plan:transient:network_timeout:4070908800000:n1:t1",
@@ -622,6 +648,8 @@
           "message": "provider returned 500",
           "at": 4070908680000
         },
+        "baselineTurnId": null,
+        "baselineAt": 4070908680000,
         "noProgressCount": 0,
         "continuationIntent": {
           "key": "plan:transient:turn_failed:4070908680000:n1:t1",
@@ -676,6 +704,8 @@
           "outcome": "completed",
           "at": 4070908800000
         },
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "continuationIntent": {
           "key": "u1",
@@ -726,6 +756,8 @@
         "nativeGoalProvider": null,
         "continuationCount": 0,
         "lastContinuedTurnId": null,
+        "baselineTurnId": null,
+        "baselineAt": 4070908800000,
         "noProgressCount": 0,
         "origin": "user",
         "lastTurn": {

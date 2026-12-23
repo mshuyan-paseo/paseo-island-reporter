@@ -115,6 +115,10 @@ export function readActiveUnstalledGoal(agent: AgentLike, now: number = Date.now
   if (obstructionReason === "delivery_unknown") return null;
   const lastTurn = g.lastTurn;
   const outcome = isRecord(lastTurn) ? lastTurn.outcome : undefined;
+  // R57 第四轮 E/T5：真实 d472 崩溃记录有 messageId 但无 text/action，工作台统一迁为 delivery_unknown；岛不得继续当 resuming。
+  if (isRecord(g.continuationIntent) && g.continuationIntent.sentAt === undefined
+    && typeof g.continuationIntent.messageId === "string" && g.continuationIntent.messageId.length > 0
+    && (typeof g.continuationIntent.text !== "string" || g.continuationIntent.text.length === 0 || typeof g.continuationIntent.action !== "string")) return null;
   // R57 第三轮 B/R6：已确认发出的旧意图超过工作台核对窗口 → 工作台判状态未知、点继续；岛同步释放，不再永久显示续跑中。
   if (isValidContinuationIntent(g.continuationIntent) && typeof (g.continuationIntent as { sentAt?: unknown }).sentAt === "number"
     && now - (g.continuationIntent as { sentAt: number }).sentAt >= SESSION_WORKBENCH_GOAL_CONTRACT.confirmationWindowMs) return null;
