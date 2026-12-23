@@ -34,7 +34,7 @@
 
 ## 版本说明
 
-### Unreleased
+### v0.1.21（2026-12-24）
 
 - **R50 待确认卡片最高优先级 `waiting` 与到期自动退场（派单 187，仅功能分支 `feat/r50-pending-choices-island`，基线 `origin/main` v0.1.20 `0db7356`；插件版本保持 `0.1.20`、SDK 保持 `0.22.4`，待主控审 diff 后授权发版 `v0.1.21`）**：
   - 新增 `server/pending-choices.ts`：唯一元数据键常量 `SESSION_WORKBENCH_CHOICES_METADATA_KEY = "session-workbench-choices"`，防御性只读纯函数 `summarizePendingChoices(rawMetadataValue, now)` / `pendingChoicesSummary(agent, now)` / `hasPendingUserChoices(agent, now)`。仅统计顶层主会话（`isMainSession`）且 `doc.archivedAt == null`、`doc.cards` 为对象中 `submission == null && resolved == null && typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > now` 的卡片，返回 `{ count, earliestExpiresAt }`；畸形/缺字段/异常 getter 零崩溃降级为零；归档、closed、background、子会话（`parentAgentId` / `paseo.parent-agent-id` / `paseo.parent-server-id`）一律不计。
