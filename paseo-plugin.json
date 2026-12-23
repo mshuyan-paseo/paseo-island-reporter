@@ -1,7 +1,7 @@
 {
   "id": "paseo-island-reporter",
   "name": "灵动岛状态上报",
-  "description": "v0.1.17 · 只读主会话（排除本机与跨主机子会话），按 display-spec 判定待确认/出错/已完成/运行中，向 Home Assistant 上报状态快照（告警令牌随快照原子送达）；支持经本机守护进程路由代其他主机上报（relayHosts），供灵动岛汇总显示。",
+  "description": "v0.1.18 · 只读主会话（排除本机与跨主机子会话），按 display-spec 判定待确认/出错/已完成/运行中，向 Home Assistant 上报状态快照（告警令牌随快照原子送达）；支持经本机守护进程路由代其他主机上报（relayHosts），供灵动岛汇总显示。",
   "requirements": {
     "paseo": ">=0.22.2"
   },
