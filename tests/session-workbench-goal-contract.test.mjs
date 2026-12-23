@@ -34,7 +34,10 @@ const clone = value => JSON.parse(JSON.stringify(value));
 test('154-B/R57 跨仓漂移守卫：当前 session-workbench 引擎真实输出与夹具及生成契约逐字一致', async () => {
   const fresh = await buildSessionWorkbenchGoalFixture(SW_ROOT);
   assert.deepEqual(fresh, fixture, '若本用例变红：工作台写出的目标事实已变化，必须同步更新 reporter 契约与夹具，不可只改 JSON 凑绿');
-  assert.equal(readFileSync(join(HERE, '../shared/session-workbench-goal-contract.generated.ts'), 'utf8'), renderGoalContractModule(fresh.contract), '生成契约必须与真实引擎 schema/decide 推导结果逐字一致，禁止手抄原因集合');
+  // 文件换行不是契约内容：Windows checkout（core.autocrlf=true）会把已提交的生成模块写成 CRLF，
+  // 而生成器输出 LF；比较前统一为 LF，避免门禁因工作树换行策略假红，同时保留逐字比对。
+  const asLf = (text) => text.replace(/\r\n/g, '\n');
+  assert.equal(asLf(readFileSync(join(HERE, '../shared/session-workbench-goal-contract.generated.ts'), 'utf8')), asLf(renderGoalContractModule(fresh.contract)), '生成契约必须与真实引擎 schema/decide 推导结果逐字一致，禁止手抄原因集合');
   assert.deepEqual(SESSION_WORKBENCH_GOAL_CONTRACT, { source: fresh.contract.source, stopReasons: fresh.contract.stopReasons, terminalStopReasons: fresh.contract.terminalStopReasons, retryModes: fresh.contract.retryModes, manualStopReasons: fresh.contract.manualStopReasons, confirmationWindowMs: fresh.contract.confirmationWindowMs, retryPlanStaleGraceMs: fresh.contract.retryPlanStaleGraceMs });
   assert.ok(currentDocs.size >= 14);
   for (const [id, doc] of currentDocs) {
