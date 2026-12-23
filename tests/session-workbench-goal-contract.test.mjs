@@ -1,6 +1,6 @@
 // 派单154-B：灵动岛 × 新版会话工作台目标事实跨插件契约。
 // 样例全部由真实 session-workbench GoalEngine 运行写出（见 tests/sw-goal-fixture.mjs）。
-// 当前 R57 夹具由已验收 92b8aee 生成；154-B 的 v0.3.0 无 retryPlan 夹具保留为滚动兼容基线。
+// 当前 R57 夹具由 SESSION_WORKBENCH_ROOT 指向的真实引擎及生成契约导出（provenance 记录实际 HEAD 短提交）；154-B 的 v0.3.0 无 retryPlan 夹具保留为滚动兼容基线。
 // 运行期重新生成对照已提交夹具与生成契约模块，两仓字段/取值一旦漂移即变红。
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -31,7 +31,7 @@ const plainIdle = (doc, id = 'a') => withGoal(doc, { id, title: id, status: 'idl
 const running = (doc, id = 'a') => withGoal(doc, { id, title: id, status: 'running' });
 const clone = value => JSON.parse(JSON.stringify(value));
 
-test('154-B/R57 跨仓漂移守卫：session-workbench 92b8aee 引擎当前真实输出与夹具及生成契约逐字一致', async () => {
+test('154-B/R57 跨仓漂移守卫：当前 session-workbench 引擎真实输出与夹具及生成契约逐字一致', async () => {
   const fresh = await buildSessionWorkbenchGoalFixture(SW_ROOT);
   assert.deepEqual(fresh, fixture, '若本用例变红：工作台写出的目标事实已变化，必须同步更新 reporter 契约与夹具，不可只改 JSON 凑绿');
   assert.equal(readFileSync(join(HERE, '../shared/session-workbench-goal-contract.generated.ts'), 'utf8'), renderGoalContractModule(fresh.contract), '生成契约必须与真实引擎 schema/decide 推导结果逐字一致，禁止手抄原因集合');
@@ -173,7 +173,7 @@ test('154-B 转换追踪：新文档从 running 到 paused/stopped finished 立�
 });
 
 // ---------------------------------------------------------------------------
-// R57（工作台 92b8aee）：有界节奏重试与灵动岛事实契约。
+// R57（工作台生成契约）：有界节奏重试与灵动岛事实契约。
 // 下列 docs 均来自 tests/fixtures/session-workbench-goal-docs.json（真实 GoalEngine 写出）；
 // 变异用例只在真实文档上替换/删除单一事实以隔离边界，不手写整份夹具。
 // ---------------------------------------------------------------------------

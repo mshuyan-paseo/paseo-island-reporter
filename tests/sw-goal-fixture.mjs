@@ -1,6 +1,8 @@
 // 跨仓契约夹具生成器：直接运行待发版 session-workbench 的真实 GoalEngine 写出的持久化文档。
 // 不手写猜测新版字段；reporter 测试在运行时调用本函数，与已提交夹具/生成契约对照以防两仓字段漂移。
-// R57 夹具由已验收的 session-workbench 92b8aee 真实引擎生成（生产 cadence/真实定时器路径，假时钟仅用于推进时间）。
+// R57 夹具由 SESSION_WORKBENCH_ROOT 指向的真实引擎（生产 cadence/真实定时器路径，假时钟仅用于推进时间）生成；
+// provenance/source 动态记录该工作树 git HEAD 短提交，避免沿用旧提交号造成来源误标；跨仓守卫按同一真实工作树重生成比对。
+import { execFileSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -21,7 +23,7 @@ async function loadWorkbench(swRoot) {
 
 const flush = async (rounds = 80) => { for (let i = 0; i < rounds; i++) await new Promise(resolve => setImmediate(resolve)); };
 
-async function generateScenario(sw, { id, text, guardStatus = 'idle', run, provider = 'antigravity', listUsage, failSend = false, base = R57_BASE }) {
+async function generateScenario(sw, { id, text, guardStatus = 'idle', run, provider = 'antigravity', listUsage, failSend = false, base = R57_BASE, revision = 'unknown' }) {
   const sends = [];
   const logs = [];
   let now = base;
@@ -96,7 +98,7 @@ async function generateScenario(sw, { id, text, guardStatus = 'idle', run, provi
     await flush();
     const doc = JSON.parse(JSON.stringify(agent.metadata[sw.GOAL_METADATA_KEY] ?? null));
     if (!doc) throw new Error(`session-workbench 未写出夹具 ${id}`);
-    const result = { id, provenance: 'paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata["session-workbench-goal"] 的原始文档', doc };
+    const result = { id, provenance: `paseo-session-workbench ${revision} GoalEngine 真实写入 agent.metadata["session-workbench-goal"] 的原始文档`, doc };
     if (id === 'stale-confirmed-intent' || id === 'delivery-unknown') {
       const at = id === 'stale-confirmed-intent' ? doc.continuationIntent.sentAt + sw.runtime.DEFAULT_RESUME_WINDOW_MS : doc.updatedAt;
       const decision = sw.runtime.decide({ doc, live: { status: 'idle', backgroundWork: null } }, at);
@@ -114,8 +116,18 @@ async function generateScenario(sw, { id, text, guardStatus = 'idle', run, provi
   }
 }
 
+/** 读取被验证工作树的真实 HEAD 短提交；仅作 provenance/source 标注，不参与判定逻辑。 */
+export function resolveWorkbenchRevision(swRoot) {
+  try {
+    const out = execFileSync('git', ['-C', swRoot, 'rev-parse', '--short=7', 'HEAD'], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    return out || 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 /** 从真实工作台导出的停止原因 schema + 运行时 decide 行为推导契约，reporter 不手工抄写原因集合。 */
-export function deriveGoalContract(sw, swRoot) {
+export function deriveGoalContract(sw, swRoot, swRevision = resolveWorkbenchRevision(swRoot)) {
   const now = R57_BASE;
   const reasons = [...sw.contracts.goalStopReasonSchema.options];
   const probeDoc = { ...sw.contracts.newGoalDoc('contract-probe', 'probe', now), revision: 1, createdAt: now, updatedAt: now };
@@ -131,7 +143,7 @@ export function deriveGoalContract(sw, swRoot) {
   const retryPlanStaleGraceMs = sw.runtime.GOAL_RETRY_PLAN_STALE_GRACE_MS;
   return {
     schemaVersion: 1,
-    source: 'paseo-session-workbench 92b8aee shared/goal/contracts.ts goalStopReasonSchema/goalRetryPlanSchema + shared/goal/runtime.ts decide() 探针',
+    source: `paseo-session-workbench ${swRevision} shared/goal/contracts.ts goalStopReasonSchema/goalRetryPlanSchema + shared/goal/runtime.ts decide() 探针`,
     swRoot: swRoot.replaceAll('\\', '/'),
     stopReasons: reasons,
     terminalStopReasons: reasons.filter(reason => states[reason] === 'stopped'),
@@ -157,6 +169,7 @@ export function renderGoalContractModule(contract) {
 /** 每个样例都由真实引擎经由 set/onTurnBefore/onTurnAfter/pause/真实定时器写出，不可手写字段。 */
 export async function buildSessionWorkbenchGoalFixture(swRoot) {
   const sw = await loadWorkbench(swRoot);
+  const swRevision = resolveWorkbenchRevision(swRoot);
   const resetAt = R57_BASE + 3 * 60 * 60_000;
   const runRetryableFailure = error => async f => {
     f.timeline = [{ turnId: 't1', item: { type: 'assistant_message', text: 'failed' } }];
@@ -279,7 +292,7 @@ export async function buildSessionWorkbenchGoalFixture(swRoot) {
     { id: 'stopped-unrecoverable-login', text: 'R57新版目标·登录失效不可恢复停止', run: runRetryableFailure({ message: 'Invalid API key · Please run /login', code: 'invalid_api_key' }) },
   ];
   const docs = [];
-  for (const scenario of scenarios) docs.push(await generateScenario(sw, scenario));
+  for (const scenario of scenarios) docs.push(await generateScenario(sw, { ...scenario, revision: swRevision }));
   // R6：旧 running@max 兼容向量交给工作台真实 parseGoalDoc/decide 处理；输入是旧版引擎曾写出的完整形状，不冒充当前引擎新写。
   const legacyRunningAtMax = {
     version: 1, agentId: 'legacy-running-at-max', active: true, status: 'active', text: '【旧版running次数用尽】目标全文保留',
@@ -292,15 +305,15 @@ export async function buildSessionWorkbenchGoalFixture(swRoot) {
   const legacyDecision = sw.runtime.decide({ doc: legacyCanonical, live: { status: 'idle', backgroundWork: null } }, R57_BASE);
   const compatibility = [{
     id: 'legacy-running-at-max',
-    provenance: '旧版工作台真实格式输入（与 tests/goal/fixtures/legacy-goal-docs.json running/null 同形）经当前真实 parseGoalDoc 规范化并 decide 判定',
+    provenance: `旧版工作台真实格式输入（与 tests/goal/fixtures/legacy-goal-docs.json running/null 同形）经当前 paseo-session-workbench ${swRevision} 真实 parseGoalDoc 规范化并 decide 判定`,
     inputDoc: legacyRunningAtMax,
     canonicalDoc: JSON.parse(JSON.stringify(legacyCanonical)),
     decision: { state: legacyDecision.state, action: legacyDecision.action, reason: legacyDecision.reason, cause: legacyDecision.cause },
   }];
-  const contract = deriveGoalContract(sw, swRoot);
+  const contract = deriveGoalContract(sw, swRoot, swRevision);
   return {
     schemaVersion: 2,
-    producer: 'paseo-session-workbench 92b8aee GoalEngine（R57 cadence，真实引擎写入）',
+    producer: `paseo-session-workbench ${swRevision} GoalEngine（R57 cadence，真实引擎写入）`,
     generatedAt: new Date(R57_BASE).toISOString(),
     contract,
     scenarios: docs,
