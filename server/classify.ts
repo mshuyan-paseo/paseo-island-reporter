@@ -1,5 +1,6 @@
 import type { AgentLike } from "./agent-fields.ts";
 import type { IslandState } from "../shared/types.ts";
+import { SESSION_WORKBENCH_GOAL_CONTRACT } from "../shared/session-workbench-goal-contract.generated.ts";
 
 /**
  * State classification strictly per display-spec.md, one session one class, priority
@@ -34,6 +35,12 @@ export function waitingCount(agent: AgentLike): number {
  *   lastTurn=completed 且未停止 → 等同旧 waiting（尚无待确认续跑意图）/resuming（意图/切换资格已写），
  *   保持 running 并吞掉中间 finished；interruptedBySwitch 的中断回合等待切换接力 → resuming。
  *   新鲜草稿（无 lastTurn/停止事实）保持旧口径 {loopState:null}。
+ * - R57（工作台有界重试节奏；只读生成的工作台契约，不手抄原因集合）：
+ *   paused 与工作台 decide() 判为 stopped 的终止原因是终态，优先于计划/意图 → null；
+ *   上一回合 failed 且带有效 continuationIntent（重试已授权/已受理）→ resuming；
+ *   有效 retryPlan（schema 形状校验）→ waiting，即使 lastTurn 仍 failed 或存在非终止 obstruction；
+ *   计划过期超过 RETRY_PLAN_STALE_GRACE_MS 视为工作台插件已停用的陈旧计划 → null（不无限 running）；
+ *   v0.3.x 无 retryPlan 的普通阻碍/失败保持原先 null，旧 loop 规则完全不变。
  * Malformed/missing metadata never throws and yields null.
  */
 export interface ActiveUnstalledGoal {
@@ -43,7 +50,47 @@ export interface ActiveUnstalledGoal {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
-export function readActiveUnstalledGoal(agent: AgentLike): ActiveUnstalledGoal | null {
+/**
+ * 持久 retryPlan 的宽限上限：工作台合法在 at 当下唤醒；最慢的稳态重试/未知限额间隔为 30 分钟，
+ * 引擎唤醒定时器也按最长 1 小时分片（GOAL_RETRY_TIMER_CHUNK_MS）。超过 at 一小时仍未被消费，
+ * 只能是写计划的插件已停用/失联，灵动岛不得无限显示运行中。宽限内（含边界）仍视为等待重试。
+ */
+export const RETRY_PLAN_STALE_GRACE_MS = 60 * 60_000;
+
+const TERMINAL_STOP_REASONS: ReadonlySet<string> = new Set(SESSION_WORKBENCH_GOAL_CONTRACT.terminalStopReasons);
+const ALL_STOP_REASONS: ReadonlySet<string> = new Set(SESSION_WORKBENCH_GOAL_CONTRACT.stopReasons);
+const RETRY_MODES: ReadonlySet<string> = new Set(SESSION_WORKBENCH_GOAL_CONTRACT.retryModes);
+
+const isNonNegativeInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 0;
+const isPositiveInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value > 0;
+const isBoundedText = (value: unknown, max: number): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= max;
+
+/** 与工作台 goalRetryPlanSchema 同形；只认真实引擎能写出的有效计划，畸形值继续走旧回退。 */
+function isValidRetryPlan(value: unknown): value is { at: number } {
+  if (!isRecord(value)) return false;
+  return isBoundedText(value.id, 240)
+    && isNonNegativeInteger(value.at)
+    && typeof value.reason === "string" && ALL_STOP_REASONS.has(value.reason)
+    && isPositiveInteger(value.failures)
+    && isNonNegativeInteger(value.firstFailureAt)
+    && typeof value.mode === "string" && RETRY_MODES.has(value.mode);
+}
+
+/** 与工作台 goalContinuationIntentSchema 同形；sentAt 缺省=已写意图待落定，仍是有效续跑中。 */
+function isValidContinuationIntent(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (!isBoundedText(value.key, 300)) return false;
+  if (!(value.turnId === null || typeof value.turnId === "string")) return false;
+  if (!isNonNegativeInteger(value.at)) return false;
+  if (value.sentAt !== undefined && !isNonNegativeInteger(value.sentAt)) return false;
+  if (value.messageId !== undefined && !isBoundedText(value.messageId, 400)) return false;
+  return true;
+}
+
+export function readActiveUnstalledGoal(agent: AgentLike, now: number = Date.now()): ActiveUnstalledGoal | null {
   const metadata = agent.metadata;
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
   const goal = metadata["session-workbench-goal"];
@@ -59,12 +106,25 @@ export function readActiveUnstalledGoal(agent: AgentLike): ActiveUnstalledGoal |
   }
   // 新版（派单143-B 起；154-B 起不再写 loop）：停止事实优先于上一回合结果。
   if (g.paused === true) return null;
-  if (g.obstruction != null) return null;
+  // R57：终止原因来自工作台真实 decide() 生成契约，优先于残留 retryPlan/continuationIntent。
+  const obstructionReason = isRecord(g.obstruction) && typeof g.obstruction.reason === "string" ? g.obstruction.reason : null;
+  if (obstructionReason !== null && TERMINAL_STOP_REASONS.has(obstructionReason)) return null;
   const lastTurn = g.lastTurn;
+  const outcome = isRecord(lastTurn) ? lastTurn.outcome : undefined;
+  // R57：重试已发出（已受理或待落定）；上一回合的 failed 不再代表最终停下。
+  if (outcome === "failed" && isValidContinuationIntent(g.continuationIntent)) return { loopState: "resuming" };
+  const retryPlan = g.retryPlan;
+  if (isValidRetryPlan(retryPlan)) {
+    // 未来计划（含限额数小时/未知30分钟）一律等待；到期后给工作台一个最长唤醒分片的宽限。
+    // 超过宽限仍未被消费=工作台插件停用/失联，释放活跃占位，不让岛永远显示运行中。
+    if (now - retryPlan.at > RETRY_PLAN_STALE_GRACE_MS) return null;
+    return { loopState: "waiting" };
+  }
+  if (g.obstruction != null) return null;
   if (isRecord(lastTurn)) {
-    const outcome = lastTurn.outcome;
     const interruptedBySwitch = lastTurn.interruptedBySwitch === true;
-    if (outcome === "failed" || outcome === "canceled") return interruptedBySwitch ? { loopState: "resuming" } : null;
+    if (outcome === "canceled") return interruptedBySwitch ? { loopState: "resuming" } : null;
+    if (outcome === "failed") return interruptedBySwitch ? { loopState: "resuming" } : null;
     if (outcome === "completed") {
       const continuationPending = interruptedBySwitch || g.continuationIntent != null || g.switchRelay != null;
       return { loopState: continuationPending ? "resuming" : "waiting" };
@@ -79,7 +139,7 @@ export interface ClassifyContext {
   suppressStaleFinished?: boolean;
 }
 
-export function classifyState(agent: AgentLike, context?: ClassifyContext): IslandState | null {
+export function classifyState(agent: AgentLike, context?: ClassifyContext, now: number = Date.now()): IslandState | null {
   const attention = agent.requiresAttention === true;
   const reason = agent.attentionReason;
   const pending = Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length > 0;
@@ -98,7 +158,7 @@ export function classifyState(agent: AgentLike, context?: ClassifyContext): Isla
     // 73-B 目标模式（154-B 同时支持新版 paused/obstruction/lastTurn 与旧版 loop）：只有活跃未停的
     // 目标才拦截中间回合完成提醒；已暂停/已停/受阻目标释放 completed；无进展的新鲜草稿不占岛。
     // waiting/error 优先级始终高于此目标模式抑制。
-    const activeGoal = readActiveUnstalledGoal(agent);
+    const activeGoal = readActiveUnstalledGoal(agent, now);
     if (activeGoal) {
       if (activeGoal.loopState !== null || (attention && reason === "finished")) return "running";
       return null;

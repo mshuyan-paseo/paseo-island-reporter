@@ -1,21 +1,26 @@
 // 派单154-B：灵动岛 × 新版会话工作台目标事实跨插件契约。
-// 样例全部由待发版 session-workbench GoalEngine 真实运行写出（见 tests/sw-goal-fixture.mjs），
-// 并在运行期重新生成对照已提交夹具，两仓字段/取值一旦漂移即变红。
+// 样例全部由真实 session-workbench GoalEngine 运行写出（见 tests/sw-goal-fixture.mjs）。
+// 当前 R57 夹具由已验收 92b8aee 生成；154-B 的 v0.3.0 无 retryPlan 夹具保留为滚动兼容基线。
+// 运行期重新生成对照已提交夹具与生成契约模块，两仓字段/取值一旦漂移即变红。
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyState, readActiveUnstalledGoal } from '../server/classify.ts';
+import { classifyState, readActiveUnstalledGoal, RETRY_PLAN_STALE_GRACE_MS } from '../server/classify.ts';
 import { SessionTracker } from '../server/transitions.ts';
-import { buildSessionWorkbenchGoalFixture } from './sw-goal-fixture.mjs';
+import { SESSION_WORKBENCH_GOAL_CONTRACT } from '../shared/session-workbench-goal-contract.generated.ts';
+import { buildSessionWorkbenchGoalFixture, renderGoalContractModule, resolveWorkbenchRoot, R57_BASE } from './sw-goal-fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SW_ROOT = resolve(HERE, '../../session-workbench');
+const SW_ROOT = resolveWorkbenchRoot();
 const GOAL_KEY = 'session-workbench-goal';
 const fixture = JSON.parse(readFileSync(join(HERE, 'fixtures/session-workbench-goal-docs.json'), 'utf8'));
-const docs = new Map(fixture.scenarios.map(entry => [entry.id, entry.doc]));
+const legacyFixture = JSON.parse(readFileSync(join(HERE, 'fixtures/session-workbench-goal-docs-v030.json'), 'utf8'));
+const docs = new Map(legacyFixture.scenarios.map(entry => [entry.id, entry.doc]));
+const currentDocs = new Map(fixture.scenarios.map(entry => [entry.id, entry.doc]));
 const T0 = Date.parse('2026-12-23T00:00:00Z');
+const R57_NOW = R57_BASE + 1000;
 
 const withGoal = (doc, over = {}) => ({
   id: 'a', title: 'a', status: 'idle', labels: {},
@@ -26,20 +31,27 @@ const plainIdle = (doc, id = 'a') => withGoal(doc, { id, title: id, status: 'idl
 const running = (doc, id = 'a') => withGoal(doc, { id, title: id, status: 'running' });
 const clone = value => JSON.parse(JSON.stringify(value));
 
-test('154-B 跨仓漂移守卫：待发版 session-workbench 引擎当前真实输出与已提交夹具深度相等', async () => {
+test('154-B/R57 跨仓漂移守卫：session-workbench 92b8aee 引擎当前真实输出与夹具及生成契约逐字一致', async () => {
   const fresh = await buildSessionWorkbenchGoalFixture(SW_ROOT);
   assert.deepEqual(fresh, fixture, '若本用例变红：工作台写出的目标事实已变化，必须同步更新 reporter 契约与夹具，不可只改 JSON 凑绿');
-  assert.ok(docs.size >= 9);
-  for (const [id, doc] of docs) {
+  assert.equal(readFileSync(join(HERE, '../shared/session-workbench-goal-contract.generated.ts'), 'utf8'), renderGoalContractModule(fresh.contract), '生成契约必须与真实引擎 schema/decide 推导结果逐字一致，禁止手抄原因集合');
+  assert.deepEqual(SESSION_WORKBENCH_GOAL_CONTRACT, { source: fresh.contract.source, stopReasons: fresh.contract.stopReasons, terminalStopReasons: fresh.contract.terminalStopReasons, retryModes: fresh.contract.retryModes });
+  assert.ok(currentDocs.size >= 14);
+  for (const [id, doc] of currentDocs) {
     assert.equal(Object.prototype.hasOwnProperty.call(doc, 'loop'), false, `${id}: 新版工作台不再写旧 loop`);
     assert.equal(doc.active, true, `${id}: 样例为可见目标`);
   }
-  assert.deepEqual(Object.keys(docs.get('paused')).includes('paused') && docs.get('paused').paused, true);
-  assert.equal(docs.get('stopped-user-canceled').obstruction.reason, 'user_stopped');
-  assert.equal(docs.get('blocked-turn-failed').obstruction.reason, 'turn_failed');
-  assert.equal(docs.get('completed-continuation-pending').lastTurn.outcome, 'completed');
-  assert.ok(docs.get('completed-continuation-pending').continuationIntent);
-  assert.equal(docs.get('fresh-draft').lastTurn, undefined);
+  assert.equal(currentDocs.get('paused').paused, true);
+  assert.equal(currentDocs.get('stopped-user-canceled').obstruction.reason, 'user_stopped');
+  assert.equal(currentDocs.get('stopped-unrecoverable-login').obstruction.reason, 'unrecoverable');
+  assert.equal(currentDocs.get('waiting-retry-network').retryPlan.mode, 'transient');
+  assert.equal(currentDocs.get('waiting-quota-unknown').retryPlan.mode, 'quota_unknown');
+  assert.equal(currentDocs.get('retry-accepted-awaiting-turn').continuationIntent.sentAt >= R57_BASE, true);
+  assert.equal(currentDocs.get('completed-continuation-pending').lastTurn.outcome, 'completed');
+  assert.ok(currentDocs.get('completed-continuation-pending').continuationIntent);
+  assert.equal(currentDocs.get('fresh-draft').lastTurn, undefined);
+  assert.deepEqual(fresh.contract.terminalStopReasons, ['user_stopped', 'max_continuations', 'no_progress', 'unrecoverable', 'too_frequent', 'retry_exhausted']);
+  assert.equal(fresh.contract.stopReasons.length, 16);
 });
 
 test('154-B 新文档 paused/obstruction/lastTurn canceled/failed 均按已停释放 finished，不再永远显示运行中', () => {
@@ -147,5 +159,181 @@ test('154-B 转换追踪：新文档从 running 到 paused/stopped finished 立�
       assert.equal(r.sessions[0].state, 'running', `${id} dt=${dt}`);
       assert.deepEqual(r.transitions, [], `${id} dt=${dt}`);
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R57（工作台 92b8aee）：有界节奏重试与灵动岛事实契约。
+// 下列 docs 均来自 tests/fixtures/session-workbench-goal-docs.json（真实 GoalEngine 写出）；
+// 变异用例只在真实文档上替换/删除单一事实以隔离边界，不手写整份夹具。
+// ---------------------------------------------------------------------------
+const WAITING_RETRY_IDS = [
+  'waiting-retry-network',
+  'waiting-retry-turn-failed',
+  'waiting-quota-reset-known',
+  'waiting-quota-reset-known-text',
+  'waiting-quota-unknown',
+];
+const docOf = id => {
+  const doc = currentDocs.get(id);
+  assert.ok(doc, `missing engine-generated R57 fixture ${id}`);
+  return doc;
+};
+
+test('R57 等待重试（临时各档）不显示已停、不误报完成；真正 idle+finished 仍归 running', () => {
+  for (const id of ['waiting-retry-network', 'waiting-retry-turn-failed']) {
+    const doc = docOf(id);
+    assert.equal(doc.lastTurn.outcome, 'failed', `${id}: 真实引擎保留 failed 上一回合`);
+    assert.equal(typeof doc.obstruction?.reason, 'string');
+    assert.ok(doc.retryPlan?.at > R57_NOW);
+    assert.deepEqual(readActiveUnstalledGoal(finished(doc), R57_NOW), { loopState: 'waiting' }, `${id}: 等待重试是活跃等待，不是已停`);
+    assert.equal(classifyState(finished(doc), undefined, R57_NOW), 'running', `${id}: 中间 finished 提醒不得报完成`);
+    assert.equal(classifyState(plainIdle(doc), undefined, R57_NOW), 'running', `${id}: 持久计划仍在，空闲也等待下次续跑`);
+    // 真实 idle+finished 若是 waited-on finished，仍由 classifyState 优先 running；只有计划失效才释放。
+    const t = new SessionTracker();
+    assert.equal(t.reconcile([running(doc)], R57_NOW).sessions[0].state, 'running');
+    const r = t.reconcile([finished(doc)], R57_NOW + 1000);
+    assert.equal(r.sessions[0].state, 'running');
+    assert.deepEqual(r.transitions, []);
+  }
+});
+
+test('R57 限额长等待：有真实重置（usage/时区文案）与未知限额三种持久计划在到期前后都保持运行中', () => {
+  const knownUsage = docOf('waiting-quota-reset-known');
+  const knownText = docOf('waiting-quota-reset-known-text');
+  const unknown = docOf('waiting-quota-unknown');
+  assert.equal(knownUsage.retryPlan.mode, 'quota_reset');
+  assert.equal(knownUsage.retryPlan.reason, 'quota_wait');
+  assert.ok(knownUsage.retryPlan.at - R57_BASE >= 3 * 60 * 60_000, 'usage 重置在未来数小时，长等待不是已停');
+  assert.equal(knownText.retryPlan.mode, 'quota_reset');
+  assert.notEqual(knownText.retryPlan.at, knownUsage.retryPlan.at, '真实文案时区解析独立于 usage 第二来源');
+  assert.ok(knownText.retryPlan.at - R57_BASE >= 12 * 60 * 60_000, '真实文案可产生超长等待');
+  assert.equal(unknown.retryPlan.mode, 'quota_unknown');
+  assert.equal(unknown.retryPlan.at - R57_BASE, 30 * 60_000, '未知限额生产间隔30分钟');
+  for (const doc of [knownUsage, knownText, unknown]) {
+    const at = doc.retryPlan.at;
+    for (const now of [R57_NOW, at - 1, at, at + RETRY_PLAN_STALE_GRACE_MS]) {
+      assert.deepEqual(readActiveUnstalledGoal(finished(doc), now), { loopState: 'waiting' }, `${doc.retryPlan.mode} now=${now}: 宽限内等待`);
+      assert.equal(classifyState(finished(doc), undefined, now), 'running', `${doc.retryPlan.mode} now=${now}: 长等待不误报完成`);
+    }
+  }
+});
+
+test('R57 重试已发出：真实受理后的 failed+continuationIntent 视为续跑中（含未落定 sentAt），坏意图不掩盖已停', () => {
+  const doc = docOf('retry-accepted-awaiting-turn');
+  assert.equal(doc.retryPlan, undefined);
+  assert.equal(doc.obstruction, undefined);
+  assert.equal(doc.lastTurn.outcome, 'failed');
+  assert.equal(doc.awaitingAutoTurn, true);
+  assert.equal(typeof doc.continuationIntent.sentAt, 'number');
+  assert.ok(doc.continuationIntent.messageId.startsWith('session-workbench:goal-continue:'));
+  const now = doc.continuationIntent.sentAt + 1000;
+  assert.deepEqual(readActiveUnstalledGoal(finished(doc), now), { loopState: 'resuming' });
+  assert.equal(classifyState(finished(doc), undefined, now), 'running', '已发出的重试不能被上一回合 failed 当成已停');
+  assert.equal(classifyState(plainIdle(doc), undefined, now), 'running');
+  // 契约：sentAt 缺省表示已写意图但发送结果尚未落定，仍是活跃续跑中（隔离真实文档去掉一个可选字段）。
+  const pending = clone(doc);
+  delete pending.continuationIntent.sentAt;
+  assert.deepEqual(readActiveUnstalledGoal(finished(pending), now), { loopState: 'resuming' });
+  assert.equal(classifyState(finished(pending), undefined, now), 'running');
+  // 畸形/空意图没有续跑资格：failed 且无有效意图仍是已停，释放 finished。
+  for (const breakIntent of [
+    intent => { delete intent.key; },
+    intent => { intent.key = ''; },
+    intent => { intent.at = 'not-a-time'; },
+    intent => { intent.at = -1; },
+    intent => { intent.turnId = 42; },
+    intent => { intent.sentAt = 'yesterday'; },
+    intent => { intent.messageId = ''; },
+  ]) {
+    const bad = clone(doc);
+    breakIntent(bad.continuationIntent);
+    assert.equal(readActiveUnstalledGoal(finished(bad), now), null, `invalid intent ${JSON.stringify(bad.continuationIntent)}`);
+    assert.equal(classifyState(finished(bad), undefined, now), 'completed');
+  }
+  const t = new SessionTracker();
+  assert.equal(t.reconcile([running(doc)], now).sessions[0].state, 'running');
+  const r = t.reconcile([finished(doc)], now + 1000);
+  assert.equal(r.sessions[0].state, 'running');
+  assert.deepEqual(r.transitions, []);
+});
+
+test('R57 已停/已暂停仍立即释放完成提醒：paused、手动停止、登录失效不可恢复均零延迟 completed', () => {
+  for (const id of ['paused', 'stopped-user-canceled', 'stopped-unrecoverable-login']) {
+    const doc = docOf(id);
+    assert.equal(readActiveUnstalledGoal(finished(doc), R57_NOW), null, `${id}: 立即释放活跃占位`);
+    assert.equal(classifyState(finished(doc), undefined, R57_NOW), 'completed', `${id}: 不延迟完成提醒`);
+    assert.equal(classifyState(plainIdle(doc), undefined, R57_NOW), null);
+    const t = new SessionTracker();
+    assert.equal(t.reconcile([running(doc)], R57_NOW).sessions[0].state, 'running');
+    const r = t.reconcile([finished(doc)], R57_NOW + 1000);
+    assert.equal(r.sessions[0].state, 'completed');
+    assert.deepEqual(r.transitions.map(x => `${x.from}->${x.to}`), ['running->completed']);
+  }
+  // 终止集合来自工作台决定行为、生成到 shared/...generated.ts；逐项验证终止优先级高于脏 retryPlan。
+  for (const reason of SESSION_WORKBENCH_GOAL_CONTRACT.terminalStopReasons) {
+    const dirty = clone(docOf('waiting-retry-network'));
+    dirty.obstruction = { reason, since: R57_BASE };
+    assert.equal(readActiveUnstalledGoal(finished(dirty), R57_NOW), null, `terminal ${reason} 必须先于 retryPlan 判停`);
+    assert.equal(classifyState(finished(dirty), undefined, R57_NOW), 'completed');
+    // 即使还残留一个已受理意图，终止原因仍优先。
+    dirty.continuationIntent = clone(docOf('retry-accepted-awaiting-turn').continuationIntent);
+    dirty.lastTurn = clone(docOf('retry-accepted-awaiting-turn').lastTurn);
+    assert.equal(readActiveUnstalledGoal(finished(dirty), R57_NOW), null, `terminal ${reason} 优先于残留意图`);
+  }
+  // paused 优先于持久计划/残留意图。
+  for (const id of ['waiting-quota-unknown', 'retry-accepted-awaiting-turn']) {
+    const paused = clone(docOf(id));
+    paused.paused = true;
+    assert.equal(readActiveUnstalledGoal(finished(paused), R57_NOW), null);
+    assert.equal(classifyState(finished(paused), undefined, R57_NOW), 'completed');
+  }
+});
+
+test('R57 v0.3.x 无 retryPlan 旧事实保持现有行为；格式无效的 retryPlan 不占岛', () => {
+  for (const id of ['blocked-turn-failed', 'blocked-quota-wait']) {
+    const old = docs.get(id);
+    assert.equal(old.retryPlan, undefined, 'v0.3.0 真实旧引擎不写 retryPlan');
+    assert.equal(readActiveUnstalledGoal(finished(old), T0), null, `${id}: 旧受阻无计划仍按已停释放`);
+    assert.equal(classifyState(finished(old), undefined, T0), 'completed');
+  }
+  // 同一 v0.3.0 真实文档即便被 R57 插件读到（墙钟未来），结果也不因新墙钟改变。
+  assert.equal(readActiveUnstalledGoal(finished(docs.get('blocked-quota-wait')), 2099_000_000_000), null);
+  for (const breakPlan of [
+    plan => { plan.id = ''; },
+    plan => { delete plan.id; },
+    plan => { plan.at = '2099-01-01'; },
+    plan => { plan.at = Number.NaN; },
+    plan => { plan.at = Number.POSITIVE_INFINITY; },
+    plan => { plan.at = -1; },
+    plan => { plan.at = R57_BASE + 0.5; },
+    plan => { plan.mode = 'cron'; },
+    plan => { plan.reason = 'made_up'; },
+    plan => { plan.failures = 0; },
+    plan => { plan.failures = 1.5; },
+    plan => { plan.firstFailureAt = -1; },
+    plan => { delete plan.firstFailureAt; },
+  ]) {
+    const bad = clone(docOf('waiting-retry-network'));
+    breakPlan(bad.retryPlan);
+    assert.equal(readActiveUnstalledGoal(finished(bad), R57_NOW), null, `invalid retryPlan ${JSON.stringify(bad.retryPlan)} 不得占岛`);
+    assert.equal(classifyState(finished(bad), undefined, R57_NOW), 'completed', `malformed never throws/never hides completion: ${JSON.stringify(bad.retryPlan)}`);
+    assert.equal(classifyState(plainIdle(bad), undefined, R57_NOW), null);
+  }
+});
+
+test('R57 过期很久的 retryPlan 有界宽限：at+1小时仍等待，超过1毫秒即释放，插件停用不永远显示运行中', () => {
+  assert.equal(RETRY_PLAN_STALE_GRACE_MS, 60 * 60_000, '宽限上界=工作台引擎最长1小时唤醒分片/大于30分钟稳态重试间隔');
+  for (const id of WAITING_RETRY_IDS) {
+    const doc = docOf(id);
+    const at = doc.retryPlan.at;
+    assert.deepEqual(readActiveUnstalledGoal(finished(doc), at + RETRY_PLAN_STALE_GRACE_MS), { loopState: 'waiting' }, `${id}: 宽限含边界`);
+    assert.equal(classifyState(finished(doc), undefined, at + RETRY_PLAN_STALE_GRACE_MS), 'running');
+    const staleAt = at + RETRY_PLAN_STALE_GRACE_MS + 1;
+    assert.equal(readActiveUnstalledGoal(finished(doc), staleAt), null, `${id}: 超过宽限期不得永远占活跃目标`);
+    assert.equal(classifyState(finished(doc), undefined, staleAt), 'completed', `${id}: 工作台插件停用很久后释放完成提醒`);
+    assert.equal(classifyState(plainIdle(doc), undefined, staleAt), null);
+    // 宽限仍有效时 default now 由真实 Date.now 决定：夹具在2099年，当前真实墙钟 < at，不依赖测试当前日期。
+    assert.deepEqual(readActiveUnstalledGoal(finished(doc)), { loopState: 'waiting' });
   }
 });
