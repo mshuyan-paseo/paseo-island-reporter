@@ -15,6 +15,7 @@
       "max_continuations",
       "no_progress",
       "send_failed",
+      "delivery_unknown",
       "agent_error",
       "quota_wait",
       "relay_missed",
@@ -36,6 +37,20 @@
       "quota_reset",
       "quota_unknown"
     ],
+    "manualStopReasons": [
+      "turn_failed",
+      "network_timeout",
+      "process_exit",
+      "send_failed",
+      "delivery_unknown",
+      "agent_error",
+      "quota_wait",
+      "relay_missed",
+      "native_loop_lost",
+      "unknown"
+    ],
+    "confirmationWindowMs": 30000,
+    "retryPlanStaleGraceMs": 3600000,
     "decisionByReason": {
       "user_stopped": "stopped",
       "user_paused": "unknown",
@@ -45,6 +60,7 @@
       "max_continuations": "unknown",
       "no_progress": "stopped",
       "send_failed": "blocked",
+      "delivery_unknown": "blocked",
       "agent_error": "blocked",
       "quota_wait": "blocked",
       "relay_missed": "blocked",
@@ -305,6 +321,14 @@
           "firstFailureAt": 4070908800000,
           "kind": "transient"
         }
+      },
+      "stalePlanDecision": {
+        "at": 4070912460001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
       }
     },
     {
@@ -351,6 +375,14 @@
           "firstFailureAt": 4070908800000,
           "kind": "transient"
         }
+      },
+      "stalePlanDecision": {
+        "at": 4070912460001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
       }
     },
     {
@@ -398,6 +430,14 @@
           "firstFailureAt": 4070908800000,
           "kind": "quota"
         }
+      },
+      "stalePlanDecision": {
+        "at": 4070923260001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
       }
     },
     {
@@ -445,6 +485,14 @@
           "firstFailureAt": 4070908800000,
           "kind": "quota"
         }
+      },
+      "stalePlanDecision": {
+        "at": 4070995260001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
       }
     },
     {
@@ -492,6 +540,14 @@
           "firstFailureAt": 4070908800000,
           "kind": "quota"
         }
+      },
+      "stalePlanDecision": {
+        "at": 4070914200001,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
       }
     },
     {
@@ -543,6 +599,116 @@
       }
     },
     {
+      "id": "stale-confirmed-intent",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "stale-confirmed-intent",
+        "active": true,
+        "status": "active",
+        "text": "R57第三轮·已确认意图超过核对窗口仍是状态未知",
+        "revision": 1,
+        "createdAt": 4070908680000,
+        "updatedAt": 4070908740000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 1,
+        "lastContinuedTurnId": "t1",
+        "lastTurn": {
+          "turnId": "t1",
+          "outcome": "failed",
+          "message": "provider returned 500",
+          "at": 4070908680000
+        },
+        "noProgressCount": 0,
+        "continuationIntent": {
+          "key": "plan:transient:turn_failed:4070908680000:n1:t1",
+          "turnId": "t1",
+          "at": 4070908740000,
+          "messageId": "session-workbench:goal-continue:stale-confirmed-intent:r1-c1-628b49d9:n1",
+          "sentAt": 4070908740000
+        },
+        "continuedTurnIds": [
+          "plan:transient:turn_failed:4070908680000:n1:t1"
+        ],
+        "origin": "user",
+        "failureStreak": {
+          "count": 1,
+          "firstFailureAt": 4070908680000,
+          "kind": "transient"
+        },
+        "recentContinuations": [
+          4070908740000
+        ],
+        "awaitingAutoTurn": true
+      },
+      "decision": {
+        "at": 4070908770000,
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown",
+        "text": "状态未知，点继续"
+      }
+    },
+    {
+      "id": "delivery-unknown",
+      "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
+      "doc": {
+        "version": 1,
+        "agentId": "delivery-unknown",
+        "active": true,
+        "status": "active",
+        "text": "R57第三轮·待发同编号连接失败满十分钟未确认是否已发",
+        "revision": 1,
+        "createdAt": 4070908800000,
+        "updatedAt": 4070909400001,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 0,
+        "lastContinuedTurnId": "u1",
+        "lastTurn": {
+          "turnId": "u1",
+          "outcome": "completed",
+          "at": 4070908800000
+        },
+        "noProgressCount": 0,
+        "continuationIntent": {
+          "key": "u1",
+          "turnId": "u1",
+          "at": 4070908800000,
+          "messageId": "session-workbench:goal-continue:delivery-unknown:r1-c1-bb82030d:n1",
+          "text": "【目标模式续跑 1】\n会话目标仍然有效且尚未完成。最新权威目标全文如下（以胶囊为准，高于任何历史文本）：\n<session-goal>\nR57第三轮·待发同编号连接失败满十分钟未确认是否已发\n</session-goal>\n请继续执行直至目标全部完成并经实测验证；不要提前停止。等待子会话/后台工作时正常挂起，不要误判完成。\n自检验收纪律：宣告完成前必须逐条对照目标的成功标准，核验真实执行/测试证据；禁止凭记忆或未实测的步骤宣称完成；仍有缺口就继续推进剩余缺口。\n目标全部完成并经实测验证后，调用 `session_goal_complete` 工具或在回复中输出 `<!-- GOAL_COMPLETE -->`；中途需调整目标请调用 `session_goal_update`；若用户已取消/删除目标，请立即停止并调用 `session_goal_cancel` 或输出 `<!-- GOAL_CANCELLED -->`。",
+          "action": "goal-continue",
+          "attempts": 1,
+          "lastAttemptAt": 4070908800000
+        },
+        "continuedTurnIds": [
+          "u1"
+        ],
+        "origin": "user",
+        "recentContinuations": [
+          4070908800000
+        ],
+        "obstruction": {
+          "reason": "delivery_unknown",
+          "since": 4070909400001
+        }
+      },
+      "decision": {
+        "at": 4070909400001,
+        "state": "blocked",
+        "action": "none",
+        "reason": "delivery_unknown",
+        "cause": null,
+        "text": "未确认是否已发送"
+      }
+    },
+    {
       "id": "stopped-unrecoverable-login",
       "provenance": "paseo-session-workbench 92b8aee GoalEngine 真实写入 agent.metadata[\"session-workbench-goal\"] 的原始文档",
       "doc": {
@@ -574,6 +740,63 @@
           "since": 4070908800000,
           "detail": "Invalid API key · Please run [路径已隐藏]"
         }
+      }
+    }
+  ],
+  "compatibility": [
+    {
+      "id": "legacy-running-at-max",
+      "provenance": "旧版工作台真实格式输入（与 tests/goal/fixtures/legacy-goal-docs.json running/null 同形）经当前真实 parseGoalDoc 规范化并 decide 判定",
+      "inputDoc": {
+        "version": 1,
+        "agentId": "legacy-running-at-max",
+        "active": true,
+        "status": "active",
+        "text": "【旧版running次数用尽】目标全文保留",
+        "revision": 3,
+        "createdAt": 4070908790000,
+        "updatedAt": 4070908799000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 30,
+        "lastContinuedTurnId": "legacy-turn-29",
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": [],
+        "loop": {
+          "state": "running",
+          "reason": null,
+          "since": 4070908799500,
+          "attempts": 0,
+          "lastTurnId": "legacy-turn-30"
+        }
+      },
+      "canonicalDoc": {
+        "version": 1,
+        "agentId": "legacy-running-at-max",
+        "active": true,
+        "status": "active",
+        "text": "【旧版running次数用尽】目标全文保留",
+        "revision": 3,
+        "createdAt": 4070908790000,
+        "updatedAt": 4070908799000,
+        "archivedAt": null,
+        "lastActiveProvider": "antigravity",
+        "lastActiveModel": "fake-fast",
+        "nativeGoalProvider": null,
+        "continuationCount": 30,
+        "lastContinuedTurnId": "legacy-turn-29",
+        "maxContinuations": 30,
+        "origin": "user",
+        "history": []
+      },
+      "decision": {
+        "state": "unknown",
+        "action": "none",
+        "reason": null,
+        "cause": "turn_unknown"
       }
     }
   ]

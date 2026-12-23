@@ -233,7 +233,19 @@
 - 部署取舍：cage 不装/不启用 reporter，由公司-pc 代报（relayHosts），保证同一传感器单一写入方（用户确认）。
 - 不伪造数值余量；快照仅状态与计数。
 
+## REQ-12 工作台 R57 第三轮两端口径一致（派单156 R6）
+
+- 共享契约 `shared/session-workbench-goal-contract.generated.ts` 与夹具 `tests/fixtures/session-workbench-goal-docs.json` 由工作台当前真实 `GoalEngine/parseGoalDoc/decide` 生成，不手抄原因集合。
+- `stale-confirmed-intent`：已确认意图在30秒窗口内岛保持 running；到达窗口即与工作台 unknown(turn_unknown,action none) 一致释放活跃占位，空闲+finished提醒呈现 completed，不假装自动续跑。
+- `delivery-unknown`：待发满10分钟无结论，工作台 blocked(delivery_unknown,action none)，岛立即释放占位并保留完成提醒；不得被残留 continuationIntent 重新冒充 resuming。
+- 超期孤儿 retryPlan：工作台与岛共享 `retryPlanStaleGraceMs=3600000`（含边界仍活跃，超过1ms 工作台 unknown、岛释放）。`SessionTracker` 必须使用同一采样时刻 `nowMs`，不得在内部偷用墙钟。
+- 旧 `running@max`：工作台唯一解析入口移除旧 loop 且不再落 max 阻碍、判 unknown 不续跑；岛对达到旧 max 的 running 文档释放，未达 max 的旧滚动兼容行为不变。
+- 滚动发布顺序：先升级并启用工作台（写新事实/待发协议/延迟清理），观察一个确认窗口后再升级灵动岛；反过来先只升岛兼容旧字段。只升工作台时旧岛对 delivery_unknown/过期意图可能仍显示 running 至终态或旧宽限；只升岛时新岛对旧工作台不认识的 delivery_unknown 已能释放，旧工作台仍自行处理节奏。禁止两仓未完成同步前合 dev/发版。
+- 测试绑定：`tests/session-workbench-goal-contract.test.mjs` 16 条（含 R57第三轮 R6 三条、跨仓漂移守卫、生成契约逐字一致）；生成器 `tests/sw-goal-fixture.mjs`。
+
 ## 需求变更记录
+
+- `2026-12-23`（派单156 R57第三轮/R6，仅推 `feat/r57-retry-plan` 不合 dev 不发版）：岛 `readActiveUnstalledGoal` 接入生成契约的确认窗口/孤儿计划宽限；过期已确认意图、delivery_unknown、旧 running@max 均不再永久 running；`SessionTracker` 使用调用方采样时刻；生成器更新为16个真实引擎场景+旧格式 running@max兼容向量；契约测试16/16。
 
 - `2026-12-23`（R57 灵动岛配套，基线 `origin/dev b18abf1` / v0.1.18，分支 `feat/r57-retry-plan`，仅改 `server/classify.ts` 与跨仓契约测试/夹具/生成契约，先红后绿，不发版不改版本号）：`readActiveUnstalledGoal` 增加可选 now 时钟（`classifyState` 同源可选 now，缺省 Date.now）并识别工作台 R57：paused/终止原因优先 null，有效 `retryPlan` 1小时宽限内 waiting、超过宽限 null，failed+有效 `continuationIntent` resuming；终止原因/重试模式/完整停止原因来自真实工作台 schema+decide 生成模块，不手抄。真实 92b8aee GoalEngine 生成14个场景新夹具；旧154-B真实夹具保留 v030 基线。R57新增6条测试先红4（等待/限额/已发/宽限），修复后13/13绿；typecheck/build:check/完整互斥套件见报告。**R57待改项**：0.22.3 真实宿主 `ComposerPill` 已核实 `pill maxWidth:160` + `Pill` label `numberOfLines:1`/`flexShrink:1` 自动截断；工作台 R57 浏览器替身尚未限宽，拟待终审后按报告补丁改替身与断言，不纳入本次灵动岛提交。
 - `2026-12-23`（派单 154-B 发版前置，基线 dev `988d41f`，独立提交，仅推 dev 不发版不改版本号）：本机宿主已为 `0.22.3`，按 `check-host-compile` 依赖/宿主对齐要求，将 `package.json` 中既有 `@getpaseo/*` 精确升级——runtime `dependencies.@getpaseo/client`、`devDependencies.@getpaseo/plugin` 均 `0.22.2→0.22.3`；`package-lock.json` 同步 root pins、integrity/resolved 及传递 `@getpaseo/protocol`、`@getpaseo/relay` `0.22.3`。`paseo-plugin.json requirements.paseo` 保持 `>=0.22.2`，不改版本号/tag/main、不动 `scripts/` 母版、历史记录中的旧版本叙述保留。现时态 `OVERVIEW.md` 能力与边界 SDK pin 同步 `0.22.3` 并在 Unreleased 入档。实跑 `npm run typecheck` PASS；`npm run build:check` PASS：`[check-host-compile] PASS host=0.22.3 installedSdk=0.22.3 id=paseo-island-reporter clientBytes=0 serverBytes=4903614 compileMs=16428`。证据 `fix-154/evidence-b/reporter-sdk-0223-typecheck.log`、`reporter-sdk-0223-build-check.log`、`reporter-sdk-0223-{client,plugin}-install.log`。

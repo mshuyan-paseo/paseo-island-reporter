@@ -55,7 +55,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  * 引擎唤醒定时器也按最长 1 小时分片（GOAL_RETRY_TIMER_CHUNK_MS）。超过 at 一小时仍未被消费，
  * 只能是写计划的插件已停用/失联，灵动岛不得无限显示运行中。宽限内（含边界）仍视为等待重试。
  */
-export const RETRY_PLAN_STALE_GRACE_MS = 60 * 60_000;
+export const RETRY_PLAN_STALE_GRACE_MS = SESSION_WORKBENCH_GOAL_CONTRACT.retryPlanStaleGraceMs;
 
 const TERMINAL_STOP_REASONS: ReadonlySet<string> = new Set(SESSION_WORKBENCH_GOAL_CONTRACT.terminalStopReasons);
 const ALL_STOP_REASONS: ReadonlySet<string> = new Set(SESSION_WORKBENCH_GOAL_CONTRACT.stopReasons);
@@ -101,6 +101,8 @@ export function readActiveUnstalledGoal(agent: AgentLike, now: number = Date.now
   const loop = g.loop;
   if (isRecord(loop)) {
     const state = loop.state;
+    // R57 第三轮 R6：旧 running 已用尽总次数不再停，但也不能冒充仍在自动推进；与工作台解析后的 unknown 一致释放活跃占位。
+    if (state === "running" && isNonNegativeInteger(g.maxContinuations) && isNonNegativeInteger(g.continuationCount) && g.continuationCount >= g.maxContinuations) return null;
     if (state === "stalled") return null;
     if (state === "running" || state === "waiting" || state === "resuming") return { loopState: state };
   }
@@ -109,8 +111,13 @@ export function readActiveUnstalledGoal(agent: AgentLike, now: number = Date.now
   // R57：终止原因来自工作台真实 decide() 生成契约，优先于残留 retryPlan/continuationIntent。
   const obstructionReason = isRecord(g.obstruction) && typeof g.obstruction.reason === "string" ? g.obstruction.reason : null;
   if (obstructionReason !== null && TERMINAL_STOP_REASONS.has(obstructionReason)) return null;
+  // 受阻且只能人工继续的待发满10分钟 delivery_unknown 优先于残留意图/计划；岛立即释放占位，不冒充仍在自动运行。
+  if (obstructionReason === "delivery_unknown") return null;
   const lastTurn = g.lastTurn;
   const outcome = isRecord(lastTurn) ? lastTurn.outcome : undefined;
+  // R57 第三轮 B/R6：已确认发出的旧意图超过工作台核对窗口 → 工作台判状态未知、点继续；岛同步释放，不再永久显示续跑中。
+  if (isValidContinuationIntent(g.continuationIntent) && typeof (g.continuationIntent as { sentAt?: unknown }).sentAt === "number"
+    && now - (g.continuationIntent as { sentAt: number }).sentAt >= SESSION_WORKBENCH_GOAL_CONTRACT.confirmationWindowMs) return null;
   // R57：重试已发出（已受理或待落定）；上一回合的 failed 不再代表最终停下。
   if (outcome === "failed" && isValidContinuationIntent(g.continuationIntent)) return { loopState: "resuming" };
   const retryPlan = g.retryPlan;

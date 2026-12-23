@@ -35,7 +35,7 @@ test('154-B/R57 跨仓漂移守卫：session-workbench 92b8aee 引擎当前真�
   const fresh = await buildSessionWorkbenchGoalFixture(SW_ROOT);
   assert.deepEqual(fresh, fixture, '若本用例变红：工作台写出的目标事实已变化，必须同步更新 reporter 契约与夹具，不可只改 JSON 凑绿');
   assert.equal(readFileSync(join(HERE, '../shared/session-workbench-goal-contract.generated.ts'), 'utf8'), renderGoalContractModule(fresh.contract), '生成契约必须与真实引擎 schema/decide 推导结果逐字一致，禁止手抄原因集合');
-  assert.deepEqual(SESSION_WORKBENCH_GOAL_CONTRACT, { source: fresh.contract.source, stopReasons: fresh.contract.stopReasons, terminalStopReasons: fresh.contract.terminalStopReasons, retryModes: fresh.contract.retryModes });
+  assert.deepEqual(SESSION_WORKBENCH_GOAL_CONTRACT, { source: fresh.contract.source, stopReasons: fresh.contract.stopReasons, terminalStopReasons: fresh.contract.terminalStopReasons, retryModes: fresh.contract.retryModes, manualStopReasons: fresh.contract.manualStopReasons, confirmationWindowMs: fresh.contract.confirmationWindowMs, retryPlanStaleGraceMs: fresh.contract.retryPlanStaleGraceMs });
   assert.ok(currentDocs.size >= 14);
   for (const [id, doc] of currentDocs) {
     assert.equal(Object.prototype.hasOwnProperty.call(doc, 'loop'), false, `${id}: 新版工作台不再写旧 loop`);
@@ -53,7 +53,7 @@ test('154-B/R57 跨仓漂移守卫：session-workbench 92b8aee 引擎当前真�
   assert.deepEqual(fresh.contract.terminalStopReasons, ['user_stopped', 'no_progress', 'unrecoverable', 'too_frequent', 'retry_exhausted']);
   assert.equal(fresh.contract.stopReasons.includes('max_continuations'), true, '旧字段只读兼容仍在枚举内');
   assert.equal(fresh.contract.decisionByReason.max_continuations, 'unknown', 'R57-07：旧总次数上限不再推导为已停，灵动岛不得据它释放活跃目标');
-  assert.equal(fresh.contract.stopReasons.length, 16);
+  assert.equal(fresh.contract.stopReasons.length, 17, 'R57第三轮停止原因新增 delivery_unknown；总次数上限仍只读兼容');
 });
 
 test('154-B 新文档 paused/obstruction/lastTurn canceled/failed 均按已停释放 finished，不再永远显示运行中', () => {
@@ -101,9 +101,12 @@ test('154-B 新文档 lastTurn completed 且未停止等同旧 waiting/resuming�
   const resumingDoc = docs.get('completed-continuation-pending');
   assert.equal(resumingDoc.lastTurn.outcome, 'completed');
   assert.ok(resumingDoc.continuationIntent?.sentAt);
-  assert.deepEqual(readActiveUnstalledGoal(finished(resumingDoc)), { loopState: 'resuming' });
-  assert.equal(classifyState(finished(resumingDoc)), 'running');
-  assert.equal(classifyState(plainIdle(resumingDoc)), 'running');
+  // R57第三轮：旧夹具已超过30秒确认窗口；滚动兼容只在窗口内仍视为续跑中，超窗按 R6 状态未知释放（见下方R6用例）。
+  const inWindow = resumingDoc.continuationIntent.sentAt + 1000;
+  assert.deepEqual(readActiveUnstalledGoal(finished(resumingDoc), inWindow), { loopState: 'resuming' });
+  assert.equal(classifyState(finished(resumingDoc), undefined, inWindow), 'running');
+  assert.equal(classifyState(plainIdle(resumingDoc), undefined, inWindow), 'running');
+  assert.equal(readActiveUnstalledGoal(finished(resumingDoc), inWindow + SESSION_WORKBENCH_GOAL_CONTRACT.confirmationWindowMs), null);
   // 无 lastTurn 的新鲜草稿保持派单73-B旧口径：finished 时活跃，无提醒时不占岛。
   const draft = docs.get('fresh-draft');
   assert.deepEqual(readActiveUnstalledGoal(finished(draft)), { loopState: null });
@@ -158,8 +161,13 @@ test('154-B 转换追踪：新文档从 running 到 paused/stopped finished 立�
     t.reconcile([running(doc)], T0);
     for (const dt of [1000, 10000, 60000]) {
       const r = t.reconcile([finished(doc)], T0 + dt);
-      assert.equal(r.sessions[0].state, 'running', `${id} dt=${dt}`);
-      assert.deepEqual(r.transitions, [], `${id} dt=${dt}`);
+      if (id === 'completed-continuation-pending' && dt >= SESSION_WORKBENCH_GOAL_CONTRACT.confirmationWindowMs) {
+        assert.equal(r.sessions[0].state, 'completed', `${id} dt=${dt}: 已超过确认窗口按状态未知释放`);
+        assert.deepEqual(r.transitions.map(x => `${x.from}->${x.to}`), ['running->completed']);
+      } else {
+        assert.equal(r.sessions[0].state, 'running', `${id} dt=${dt}`);
+        assert.deepEqual(r.transitions, [], `${id} dt=${dt}`);
+      }
     }
   }
 });
@@ -338,4 +346,78 @@ test('R57 过期很久的 retryPlan 有界宽限：at+1小时仍等待，超过1
     // 宽限仍有效时 default now 由真实 Date.now 决定：夹具在2099年，当前真实墙钟 < at，不依赖测试当前日期。
     assert.deepEqual(readActiveUnstalledGoal(finished(doc)), { loopState: 'waiting' });
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// R57 第三轮 R6：同一文档同一时刻两端一致。工作台真实 decide/夹具决定语义，
+// 岛不手抄窗口/宽限；状态映射：自动活跃态→岛 running；unknown/blocked(delivery_unknown)/过期计划→释放活跃占位，
+// 空闲+finished 提醒显示 completed，提醒用户处理而不是假装自动继续。
+// ---------------------------------------------------------------------------
+test('R57第三轮 R6 过期意图：窗口内仍续跑中，达到确认窗口即与工作台 unknown 一致释放；delivery_unknown立即释放', () => {
+  const staleEntry = fixture.scenarios.find(entry => entry.id === 'stale-confirmed-intent');
+  const stale = docOf('stale-confirmed-intent');
+  assert.equal(staleEntry.decision.state, 'unknown');
+  assert.equal(staleEntry.decision.cause, 'turn_unknown');
+  assert.equal(staleEntry.decision.action, 'none');
+  const sentAt = stale.continuationIntent.sentAt;
+  const W = SESSION_WORKBENCH_GOAL_CONTRACT.confirmationWindowMs;
+  assert.equal(W, 30_000);
+  const before = sentAt + W - 1;
+  assert.deepEqual(readActiveUnstalledGoal(finished(stale), before), { loopState: 'resuming' }, '窗口内仍视为已确认续跑中');
+  assert.equal(classifyState(finished(stale), undefined, before), 'running');
+  for (const now of [sentAt + W, staleEntry.decision.at, R57_BASE + 60_000]) {
+    assert.equal(readActiveUnstalledGoal(finished(stale), now), null, `过期意图 now=${now}: 不再永久显示续跑中`);
+    assert.equal(classifyState(finished(stale), undefined, now), 'completed', '释放活跃占位后呈现完成提醒供用户决定是否点继续');
+    assert.equal(classifyState(plainIdle(stale), undefined, now), null);
+  }
+  const deliveryEntry = fixture.scenarios.find(entry => entry.id === 'delivery-unknown');
+  const delivery = docOf('delivery-unknown');
+  assert.equal(deliveryEntry.decision.state, 'blocked');
+  assert.equal(deliveryEntry.decision.reason, 'delivery_unknown');
+  assert.equal(deliveryEntry.decision.action, 'none');
+  assert.equal(delivery.obstruction.reason, 'delivery_unknown');
+  assert.equal(delivery.continuationIntent.sentAt, undefined);
+  assert.ok(delivery.continuationIntent.text.length > 0, '待发原文仍在，人工继续才新编号');
+  assert.equal(readActiveUnstalledGoal(finished(delivery), deliveryEntry.decision.at), null);
+  assert.equal(classifyState(finished(delivery), undefined, deliveryEntry.decision.at), 'completed');
+  assert.equal(classifyState(plainIdle(delivery), undefined, deliveryEntry.decision.at), null);
+});
+
+test('R57第三轮 R6 超期重试计划：工作台 unknown(turn_unknown) 与岛同一小时宽限边界释放', () => {
+  const grace = SESSION_WORKBENCH_GOAL_CONTRACT.retryPlanStaleGraceMs;
+  assert.equal(grace, RETRY_PLAN_STALE_GRACE_MS);
+  assert.equal(grace, 3_600_000);
+  for (const id of WAITING_RETRY_IDS) {
+    const doc = docOf(id);
+    const at = doc.retryPlan.at;
+    assert.deepEqual(readActiveUnstalledGoal(finished(doc), at + grace), { loopState: 'waiting' }, `${id}: 边界仍在宽限`);
+    const staleAt = at + grace + 1;
+    assert.equal(readActiveUnstalledGoal(finished(doc), staleAt), null, `${id}: 超期释放`);
+    assert.equal(classifyState(finished(doc), undefined, staleAt), 'completed');
+    const entry = fixture.scenarios.find(item => item.id === id);
+    assert.equal(entry.stalePlanDecision.at, staleAt);
+    assert.equal(entry.stalePlanDecision.state, 'unknown', `${id}: 工作台同一时刻也判状态未知`);
+    assert.equal(entry.stalePlanDecision.cause, 'turn_unknown');
+    assert.equal(entry.stalePlanDecision.action, 'none', '超期孤儿计划绝不自动续跑');
+  }
+});
+
+test('R57第三轮 R6 旧 running@max：工作台真实解析为 unknown/不续跑，岛释放而不是永久 running', () => {
+  assert.equal(fixture.compatibility.length, 1);
+  const compat = fixture.compatibility[0];
+  assert.equal(compat.id, 'legacy-running-at-max');
+  assert.equal(compat.inputDoc.loop.state, 'running');
+  assert.equal(compat.inputDoc.continuationCount, compat.inputDoc.maxContinuations);
+  assert.equal(compat.canonicalDoc.loop, undefined, '工作台唯一读取入口已移除旧 loop');
+  assert.equal(compat.canonicalDoc.obstruction, undefined, '退休总次数上限不再落 max_continuations 阻碍');
+  assert.equal(compat.decision.state, 'unknown');
+  assert.equal(compat.decision.action, 'none');
+  assert.equal(compat.decision.reason, null);
+  const legacyAgent = withGoal(compat.inputDoc, { requiresAttention: true, attentionReason: 'finished' });
+  assert.equal(readActiveUnstalledGoal(legacyAgent, R57_BASE), null, '岛不再把旧 running@max 当自动推进');
+  assert.equal(classifyState(legacyAgent, undefined, R57_BASE), 'completed');
+  // 未达旧 max 的历史 running 文档仍按既有滚动兼容口径保持 running（仅退休 max 这一终点）。
+  const below = clone(compat.inputDoc); below.continuationCount = below.maxContinuations - 1;
+  assert.deepEqual(readActiveUnstalledGoal(withGoal(below, { requiresAttention: true, attentionReason: 'finished' }), R57_BASE), { loopState: 'running' });
 });

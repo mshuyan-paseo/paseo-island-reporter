@@ -12,6 +12,7 @@ export const SESSION_WORKBENCH_GOAL_CONTRACT = {
     "max_continuations",
     "no_progress",
     "send_failed",
+    "delivery_unknown",
     "agent_error",
     "quota_wait",
     "relay_missed",
@@ -32,5 +33,19 @@ export const SESSION_WORKBENCH_GOAL_CONTRACT = {
     "transient",
     "quota_reset",
     "quota_unknown"
-  ]
+  ],
+  "manualStopReasons": [
+    "turn_failed",
+    "network_timeout",
+    "process_exit",
+    "send_failed",
+    "delivery_unknown",
+    "agent_error",
+    "quota_wait",
+    "relay_missed",
+    "native_loop_lost",
+    "unknown"
+  ],
+  "confirmationWindowMs": 30000,
+  "retryPlanStaleGraceMs": 3600000
 } as const;
