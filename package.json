@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@getpaseo/client": "0.22.3",
+    "@getpaseo/protocol": "0.22.3",
     "ws": "8.23.2"
   },
   "devDependencies": {

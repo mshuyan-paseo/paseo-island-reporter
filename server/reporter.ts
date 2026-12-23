@@ -328,8 +328,34 @@ export function createReporter(deps: ReporterDeps) {
         cursor = next;
       }
       if (stopped || generation !== listGeneration) return;
+      // R64：分页 list entry 是 AgentListItemPayload（无 pendingPermissions/metadata），
+      // 不能作为官方状态判定输入。对每个条目经公开 PaseoAgentHandle.refresh() 取完整
+      // AgentSnapshotPayload；这是订阅快照/重连对账的一次性读取，不新增轮询。
+      const hydrated = new Map<string, AgentLike>();
+      const listed = [...collected.values()];
+      const agentsApi = daemon.api.agents as typeof daemon.api.agents & { ref?: (id: string) => { refresh?: () => Promise<{ agent?: AgentLike } | null> } };
+      const cursor0 = { next: 0 };
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const at = cursor0.next++;
+          if (at >= listed.length) return;
+          const item = listed[at]!;
+          const handle = typeof agentsApi.ref === "function" ? agentsApi.ref(item.id) : null;
+          if (handle && typeof handle.refresh === "function") {
+            const fresh = await handle.refresh();
+            if (stopped || generation !== listGeneration) return;
+            if (fresh?.agent) hydrated.set(item.id, fresh.agent);
+          } else {
+            // Legacy injected test doubles from before 0.22.3 have no ref(); production
+            // PaseoApi always does. Never used against a real daemon.
+            hydrated.set(item.id, item);
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(8, Math.max(1, listed.length)) }, () => worker()));
+      if (stopped || generation !== listGeneration) return;
       agents.clear();
-      for (const [id, agent] of collected) agents.set(id, agent);
+      for (const [id, agent] of hydrated) agents.set(id, agent);
       // G2-RPT-02: replay the deltas that arrived during this fullList's pagination window, in
       // arrival order, so the (possibly stale) pages never overwrite a newer subscription update.
       for (const [id, delta] of deltas) {

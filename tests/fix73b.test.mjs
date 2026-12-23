@@ -53,11 +53,13 @@ test('73B silent draft goal (active, no loop, no attention) classifies null, nev
   assert.deepEqual(readActiveUnstalledGoal(withGoal({ id: 'a', status: 'idle', labels: {} }, g)), { loopState: null });
 });
 
-test('73B waiting/error outrank goal-mode suppression (0ms alert priority)', () => {
+test('R64 官方 needs_input/failed 优先于目标胶囊；已读 status=error 不再自行报错', () => {
   const g = goal({ loop: { state: 'running' } });
   assert.equal(classifyState(withGoal({ ...finished('a'), pendingPermissions: [{ id: 'p' }] }, g)), 'waiting');
   assert.equal(classifyState(withGoal({ ...finished('a'), requiresAttention: true, attentionReason: 'permission' }, g)), 'waiting');
-  assert.equal(classifyState(withGoal({ ...finished('a'), status: 'error' }, g)), 'error');
+  // 官方 failed 只认未读 error（requiresAttention=true + reason=error）。status=error
+  // 但注意力仍是 finished 时落 attention 桶；status error 已读属 done。不再仅凭 status 判错。
+  assert.equal(classifyState(withGoal({ ...finished('a'), status: 'error' }, g)), 'completed');
   assert.equal(classifyState(withGoal({ ...finished('a'), requiresAttention: true, attentionReason: 'error' }, g)), 'error');
 });
 
@@ -262,11 +264,11 @@ test('73B reporter: silent draft goal never occupies the island', async () => {
   h.reporter.stop();
 });
 
-test('73B reporter: waiting/error during goal mode alert immediately (0ms)', async () => {
+test('R64 reporter: 目标模式中官方 needs_input/failed 仍立即告警（0ms）', async () => {
   const g = goal({ loop: { state: 'running' } });
   for (const [agent, state] of [
     [withGoal({ ...finished('a'), requiresAttention: true, attentionReason: 'permission' }, g), 'waiting'],
-    [withGoal({ ...finished('a'), status: 'error' }, g), 'error'],
+    [withGoal({ ...finished('a'), requiresAttention: true, attentionReason: 'error' }, g), 'error'],
   ]) {
     const h = harness([withGoal(running('a'), g)]);
     await h.reporter.start();

@@ -1,6 +1,6 @@
 import type { AgentLike } from "./agent-fields.ts";
 import type { IslandSession, IslandState } from "../shared/types.ts";
-import { classifyState, waitingCount } from "./classify.ts";
+import { classifyState, officialStateBucket } from "./classify.ts";
 import { isMainSession, resolveLocalParentId } from "./filter.ts";
 
 export interface Transition {
@@ -63,12 +63,12 @@ export class SessionTracker {
       if (child.archivedAt || child.status === "closed" || child.background === true) continue;
       const directParentId = resolveLocalParentId(child, hostServerId);
       if (!directParentId) continue;
-      const childPending = Array.isArray(child.pendingPermissions) && child.pendingPermissions.length > 0;
-      const childWaiting = childPending || (child.requiresAttention === true && child.attentionReason === "permission");
-      const childActive = childWaiting
-        || child.status === "running"
-        || child.status === "initializing"
-        || (child.status === "idle" && waitingCount(child) > 0);
+      // 灵动岛特有的同机子会话聚合：基础类别同样取官方桶。
+      // needs_input=等待审批；running/waiting=仍在活动；initializing 沿用旧聚合为活动；
+      // failed/attention/done（含已读 error、完成未读、普通空闲）不拉起父目标。
+      const childBucket = officialStateBucket(child);
+      const childWaiting = childBucket === "needs_input";
+      const childActive = childWaiting || childBucket === "running" || childBucket === "waiting" || child.status === "initializing";
       if (!childActive) continue;
 
       const visited = new Set<string>([child.id]);

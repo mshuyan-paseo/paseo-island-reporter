@@ -12,8 +12,8 @@ test('waiting: requiresAttention + permission reason', () => {
   assert.equal(classifyState(a({ requiresAttention: true, attentionReason: 'permission' })), 'waiting');
 });
 
-test('error: status=error', () => {
-  assert.equal(classifyState(a({ status: 'error' })), 'error');
+test('官方 done: 已读 error（requiresAttention 已清）不再重复报错', () => {
+  assert.equal(classifyState(a({ status: 'error' })), null);
 });
 
 test('error: requiresAttention + error reason', () => {
@@ -24,9 +24,9 @@ test('completed: idle + attention finished', () => {
   assert.equal(classifyState(a({ status: 'idle', requiresAttention: true, attentionReason: 'finished' })), 'completed');
 });
 
-test('running: status running / initializing', () => {
+test('官方桶: running 运行中；initializing 不自行升级为 running', () => {
   assert.equal(classifyState(a({ status: 'running' })), 'running');
-  assert.equal(classifyState(a({ status: 'initializing' })), 'running');
+  assert.equal(classifyState(a({ status: 'initializing' })), null);
 });
 
 test('running: idle but waitingOn>0 (waiting on background/subagents)', () => {
@@ -46,8 +46,8 @@ test('priority waiting > error', () => {
   assert.equal(classifyState(a({ status: 'error', pendingPermissions: [{ id: 'p' }] })), 'waiting');
 });
 
-test('priority error > completed', () => {
-  assert.equal(classifyState(a({ status: 'error', requiresAttention: true, attentionReason: 'finished' })), 'error');
+test('官方优先级: error 状态但未读原因是 finished → attention → completed（不凭 lifecycle 子串判错）', () => {
+  assert.equal(classifyState(a({ status: 'error', requiresAttention: true, attentionReason: 'finished' })), 'completed');
 });
 
 test('running beats completed: idle + waitingOn>0 + finished attention stays running', () => {
@@ -79,11 +79,11 @@ test('priority waiting > idle+waitingOn>0', () => {
   assert.equal(classifyState(a({ status: 'idle', waitingOn: 2, requiresAttention: true, attentionReason: 'permission' })), 'waiting');
 });
 
-test('priority error > idle+waitingOn>0', () => {
-  assert.equal(classifyState(a({ status: 'error', waitingOn: 2 })), 'error');
+test('官方优先级: 只有未读 error 才是 failed；已读 error 仍可处于等待/运行桶', () => {
+  assert.equal(classifyState(a({ status: 'error', waitingOn: 2 })), 'running');
   assert.equal(classifyState(a({ status: 'idle', waitingOn: 2, requiresAttention: true, attentionReason: 'error' })), 'error');
 });
 
-test('closed + waitingOn>0 is not active', () => {
-  assert.equal(classifyState(a({ status: 'closed', waitingOn: 1 })), null);
+test('官方 derive 优先级先于 closed：closed + waitingOn>0 落 waiting 桶，灵动岛映射 running', () => {
+  assert.equal(classifyState(a({ status: 'closed', waitingOn: 1 })), 'running');
 });

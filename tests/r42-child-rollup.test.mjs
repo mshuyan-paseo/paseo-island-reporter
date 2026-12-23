@@ -377,12 +377,12 @@ test('R42-06: closed, archived, background, error, plain idle, and cross-host ch
   assert.equal(rDone.transitions[0].to, 'completed');
 });
 
-test('R42-07: main own waiting and error outrank active or waiting child', () => {
+test('R42-07: 官方 needs_input/failed 优先于子会话聚合；已读 error 属官方 done，可被子会话等待/活动覆盖', () => {
   assert.equal(classifyState(mainFinished('m1')), 'completed');
   assert.equal(classifyState(mainFinished('m1'), { suppressStaleFinished: true }), null);
   assert.equal(classifyState(mainFinished('m1'), { hasActiveChild: true }), 'running');
   assert.equal(classifyState(mainRunning('m1'), { hasWaitingChild: true }), 'waiting');
-  assert.equal(classifyState({ id: 'm1', status: 'error' }, { hasWaitingChild: true, hasActiveChild: true }), 'error');
+  assert.equal(classifyState({ id: 'm1', status: 'error' }, { hasWaitingChild: true, hasActiveChild: true }), 'waiting');
   assert.equal(classifyState({ id: 'm1', status: 'idle', requiresAttention: true, attentionReason: 'error' }, { hasWaitingChild: true }), 'error');
   assert.equal(classifyState({ id: 'm1', status: 'error', pendingPermissions: [{ id: 'p' }] }, { hasActiveChild: true }), 'waiting');
   assert.equal(classifyState({ id: 'm1', status: 'idle', requiresAttention: true, attentionReason: 'permission' }, { hasActiveChild: true }), 'waiting');
@@ -395,7 +395,7 @@ test('R42-07: main own waiting and error outrank active or waiting child', () =>
     localChild('c-run-2', 'm-wait', { status: 'running' }),
   ], T0, 'srv_HOME');
   const byId = new Map(res.sessions.map((s) => [s.id, s.state]));
-  assert.equal(byId.get('m-err'), 'error');
+  assert.equal(byId.get('m-err'), 'waiting');
   assert.equal(byId.get('m-wait'), 'waiting');
 });
 
