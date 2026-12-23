@@ -33,7 +33,7 @@
 
 ## 版本说明
 
-### Unreleased
+### v0.1.20（2026-12-24）
 
 - **v0.1.20：R57 目标续跑/重试计划配套（配套 `session-workbench v0.4.0` 正式版 `744313a`，SDK 精确对齐 Paseo `0.22.4`）**：以 R64 官方状态桶（`deriveAgentStateBucket`/`officialStateBucket`/`OFFICIAL_BUCKET_TO_ISLAND`）为骨架手工并入 `feat/r57-retry-plan`（`7ef4158`）的目标数据判定，保留 v0.1.19 全部 R64 行为（官方桶优先级、目标胶囊 `paused`/终止阻碍优先于旧 `loop` 影子、单会话 refresh 降级/可取消退避补读、完整快照与代报路径、`deriveAgentStateBucket` 子会话聚合）。
   - **R57 目标判定增值**：工作台持久 `retryPlan`（临时/quota 重置/限额未知，最长可数小时）在 `at + 1小时` 宽限内即使 `lastTurn=failed` 且仍有非终止 `obstruction` 也保持 `waiting`→灵动岛“运行中”，不误报已停/完成；`lastTurn=failed` 但已有有效 `continuationIntent`（重试已发出/已受理）保持 `resuming`→“运行中”，清零重试不被上一回合 failed 误停。终止停止原因（来自真实 schema+`decide()` 生成的 `shared/session-workbench-goal-contract.generated.ts`，不手抄）、`paused`、`delivery_unknown` 与所有非终止阻碍仍压过旧 `loop` 影子并立即释放完成提醒；过期超过 1 小时的孤儿 `retryPlan`、超过 30 秒确认窗口的已确认意图、d472 有 `messageId` 无正文的坏意图、旧 `loop` `running` 已用尽 `maxContinuations` 均与工作台 `unknown` 对齐释放为已停，避免永久 running。`classifyState(..., now?)` 两处官方活跃分支都传 `now`，`server/transitions.ts` 保留官方 `officialStateBucket` 子会话聚合并以第三参传入 `nowMs`。
