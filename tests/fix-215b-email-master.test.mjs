@@ -100,3 +100,54 @@ test('215-B reporter: shared redaction keeps icon@2x.webp and left-pad@1.3.0-rc 
     assert.equal(formatSdkLog(new Error(input), 'notify', 200).endsWith(input), true, `formatSdkLog keeps ${input}`);
   }
 });
+
+// 派单 218-B：217-M 母版根治连字符后缀 / IDN / atext 特殊字符 / 带引号 local-part
+// 与 CJK TLD 尾词吞并；reporter 生产等价 SDK logger 与本地漏斗统一只经共享母版。
+const EMAIL_CASES_218B = [
+  ['SMTP rejected alice@example.com-please', 'SMTP rejected [邮箱已隐藏]-please'],
+  ['alice@example.中国', '[邮箱已隐藏]'],
+  ['alice&bob@example.com', '[邮箱已隐藏]'],
+  ['"alice ops"@example.com', '[邮箱已隐藏]'],
+  ['联系 alice@例子.公司失败', '联系 [邮箱已隐藏]失败'],
+];
+
+test('218-B reporter: production SDK logger and local funnels mask hyphen-suffix, IDN, ampersand and quoted-local emails exactly', () => {
+  for (const [input, expected] of EMAIL_CASES_218B) {
+    assert.equal(redactSensitive(input), expected, `redactSensitive exact output for ${input}`);
+    assert.equal(errorDetail(new Error(input)), `Error: ${expected}`, `errorDetail exact output for ${input}`);
+    assert.equal(cappedDetail(new Error(input), 200), `Error: ${expected}`, `cappedDetail exact output for ${input}`);
+    assert.equal(formatSdkLog(new Error(input), 'notify', 200), `notify Error: ${expected}`, `formatSdkLog exact output for ${input}`);
+    const lines = emitProductionWarn(new Error(input), 'notify');
+    assert.equal(lines.length, 1, `production SDK logger emits exactly one line for ${input}`);
+    const line = lines[0];
+    assert.ok(line.startsWith('[sdk:warn] notify '), `production SDK logger keeps its prefix: ${line}`);
+    assert.ok(line.length <= 200, `production SDK logger stays within the 200-char cap: ${line.length}`);
+    assert.ok(line.includes(expected), `production SDK logger carries the exact redacted text for ${input}: ${line}`);
+    assertNoEmailFragment(line, `production SDK logger ${input}`);
+  }
+  const cjkTail = redactSensitive('联系 alice@例子.公司失败');
+  assert.equal(cjkTail, '联系 [邮箱已隐藏]失败', 'CJK TLD boundary keeps the trailing prose word 失败');
+  assert.ok(cjkTail.endsWith('失败'), 'the failure reason after the address is never swallowed');
+  assert.equal(emitProductionWarn(new Error('联系 alice@例子.公司失败'), 'notify')[0].includes('联系 [邮箱已隐藏]失败'), true);
+});
+
+test('218-B reporter: shared redaction, SDK funnels and production logger keep icon@2x.webp and left-pad@1.3.0-rc readable', () => {
+  const masks = ['[邮箱已隐藏]', '<REDACTED_EMAIL>', '[REDACTED]', '[redacted]'];
+  for (const input of [
+    'icon@2x.webp',
+    'Cannot decode icon@2x.webp',
+    'left-pad@1.3.0-rc',
+    'Cannot resolve package left-pad@1.3.0-rc from registry',
+  ]) {
+    assert.equal(redactSensitive(input), input, `redactSensitive keeps ${input}`);
+    assert.equal(errorDetail(new Error(input)), `Error: ${input}`, `errorDetail keeps ${input}`);
+    assert.equal(cappedDetail(new Error(input), 200), `Error: ${input}`, `cappedDetail keeps ${input}`);
+    assert.equal(formatSdkLog(new Error(input), 'notify', 200), `notify Error: ${input}`, `formatSdkLog keeps ${input}`);
+    const lines = emitProductionWarn(new Error(input), 'notify');
+    assert.equal(lines.length, 1, `production SDK logger emits exactly one line for ${input}`);
+    assert.ok(lines[0].includes(input), `production SDK logger keeps ${input}: ${lines[0]}`);
+    for (const mask of masks) {
+      assert.ok(!lines[0].includes(mask), `production SDK logger does not emit ${mask} for ${input}: ${lines[0]}`);
+    }
+  }
+});
