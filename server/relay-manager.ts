@@ -3,7 +3,7 @@ import { reporterSettings } from "../shared/settings.ts";
 import type { LocalDaemon } from "./daemon.ts";
 import { connectRoutedDaemon, parseRelayHosts, type RelayHost } from "./relay.ts";
 import { createReporter, FALLBACK_TICK_MS, readLocalServerId } from "./reporter.ts";
-import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
+import { cappedDetail, redactSensitive, shouldLogFailure } from "./log-hygiene.ts";
 
 type ReporterSettings = PluginSettings<typeof reporterSettings.schema>;
 
@@ -24,7 +24,8 @@ export interface RelayManagerDeps {
 }
 
 interface RelayInstance {
-  reporter: { start: () => Promise<void>; stop: () => void };
+  /** A-01: reporter.stop() is an idempotent never-rejecting Promise<void>; legacy void is accepted. */
+  reporter: { start: () => Promise<void>; stop: () => void | Promise<void> };
   label: string;
 }
 
@@ -54,6 +55,9 @@ export function createRelayManager(deps: RelayManagerDeps) {
     clearInterval: (h) => clearInterval(h as ReturnType<typeof setInterval>),
   };
   const instances = new Map<string, RelayInstance>();
+  /** A-01: teardown promises already started by reconcile removals/restarts, awaited by stop(). */
+  const stopping = new Set<Promise<void>>();
+  let stopPromise: Promise<void> | null = null;
   let stopped = false;
   let localServerId = "";
   let queue: Promise<void> = Promise.resolve();
@@ -89,6 +93,23 @@ export function createRelayManager(deps: RelayManagerDeps) {
       // Serialized like every other reconcile; the read itself happens inside reconcile().
       enqueue();
     }, FALLBACK_TICK_MS);
+  }
+
+  /**
+   * A-01: starts one instance teardown synchronously (preserving legacy event ordering for sync
+   * test doubles) and tracks it. The returned promise never rejects even if a custom reporter.stop
+   * throws/rejects; it resolves only after that reporter's own bounded ordered cleanup settles.
+   */
+  function stopInstance(instance: RelayInstance): Promise<void> {
+    let pending: Promise<void>;
+    try {
+      pending = Promise.resolve(instance.reporter.stop()).then(() => undefined, () => undefined);
+    } catch {
+      pending = Promise.resolve();
+    }
+    stopping.add(pending);
+    void pending.finally(() => { stopping.delete(pending); });
+    return pending;
   }
 
   // Relay instances share the local settings document (enabled/haUrl/haToken gate
@@ -153,14 +174,21 @@ export function createRelayManager(deps: RelayManagerDeps) {
     for (const [serverId, instance] of [...instances]) {
       const next = wanted.get(serverId);
       if (next && next.label === instance.label) continue;
-      instance.reporter.stop();
       instances.delete(serverId);
+      const pendingStop = stopInstance(instance);
       log(next
         ? `Relay instance restarting (label changed): ${serverId}`
         : `Relay instance stopped: ${serverId}`);
+      // A-01: serialize removal/restart with the instance's own ordered bounded teardown
+      // (routed API release -> origin API release -> origin lean client close) before starting
+      // any replacement instance or resolving this reconcile.
+      await pendingStop;
+      if (stopped) return;
     }
+    if (stopped) return;
     for (const [serverId, entry] of wanted) {
       if (instances.has(serverId)) continue;
+      if (stopped) break;
       const reporter = createReporterImpl({
         settings: labelSettings(entry.label),
         log: (message) => log(`[relay ${serverId}] ${message}`),
@@ -169,7 +197,7 @@ export function createRelayManager(deps: RelayManagerDeps) {
         reporterServerId: localServerId,
       });
       instances.set(serverId, { reporter, label: entry.label });
-      log(`Relay instance starting: server=${serverId} label=${entry.label}`);
+      log(`Relay instance starting: server=${serverId} label=${redactSensitive(entry.label)}`);
       void reporter.start().catch((err) =>
         log(`[relay ${serverId}] start failed: ${cappedDetail(err)}`));
     }
@@ -184,15 +212,30 @@ export function createRelayManager(deps: RelayManagerDeps) {
 
   const removeSettingsListener = settings.subscribe(() => enqueue());
 
+  /**
+   * A-01: asynchronous bounded stop. Synchronously marks stopped, clears timers/settings
+   * subscription and initiates every active instance's stop; returns a memoized never-rejecting
+   * Promise<void> that settles after all instances (and any reconcile-initiated removal already
+   * in flight) finish their own bounded ordered cleanup. Legacy sync callers ignoring the
+   * returned promise see no unhandledRejection.
+   */
+  function stop(): Promise<void> {
+    if (stopPromise) return stopPromise;
+    stopped = true;
+    clearServerIdRetry();
+    removeSettingsListener();
+    const active = [...instances.values()];
+    instances.clear();
+    const closing: Promise<void>[] = [];
+    for (const instance of active) closing.push(stopInstance(instance));
+    for (const pending of stopping) closing.push(pending);
+    stopPromise = Promise.allSettled(closing).then(() => undefined);
+    return stopPromise;
+  }
+
   return {
     start: enqueue,
-    stop(): void {
-      stopped = true;
-      clearServerIdRetry();
-      removeSettingsListener();
-      for (const [, instance] of instances) instance.reporter.stop();
-      instances.clear();
-    },
+    stop,
     /** Inspection helper (tests): currently managed relay serverIds. */
     list: (): string[] => [...instances.keys()],
   };

@@ -6,7 +6,7 @@ import type { OwnedSubscription, PaseoAgentListResult } from "@getpaseo/client";
 import { reporterSettings } from "../shared/settings.ts";
 import type { IslandSession, IslandState } from "../shared/types.ts";
 import type { AgentLike } from "./agent-fields.ts";
-import { connectLocalDaemon, paseoHome, type LocalDaemon } from "./daemon.ts";
+import { connectLocalDaemon, paseoHome, settleWithin, STOP_TEARDOWN_BUDGET_MS, type LocalDaemon } from "./daemon.ts";
 import { buildSnapshotAttributes } from "./payload.ts";
 import { hostSlug } from "./slug.ts";
 import { SessionTracker } from "./transitions.ts";
@@ -123,6 +123,10 @@ export function createReporter(deps: ReporterDeps) {
   const tracker = new SessionTracker();
   const agents = new Map<string, AgentLike>();
   let stopped = false;
+  /** A-01: the current start() task, so an async stop() can await in-flight connect cleanup. */
+  let activeStart: Promise<void> | null = null;
+  /** A-01: memoized never-rejecting teardown promise (stop() is idempotent and may be called sync). */
+  let stopPromise: Promise<void> | null = null;
   let daemon: LocalDaemon | null = null;
   let subscription: OwnedSubscription<PaseoAgentListResult> | null = null;
   let observerCleanup: (() => void) | null = null;
@@ -851,14 +855,17 @@ export function createReporter(deps: ReporterDeps) {
     log(`Reporter started; server=${serverId || "unknown"} slug=${slug || "none"} sessions=${currentSessions.length}`);
   }
 
-  async function start(): Promise<void> {
-    firstListSucceeded = false; // G1-10: every start begins with no known count
-    clearChoicesExpiryTimer();
-    serverId = await readServerId();
-    slug = serverId ? hostSlug(serverId) : "";
-    reporterId = deps.reporterServerId?.trim() || serverId;
-    await readConfig();
-    await attemptConnect();
+  function start(): Promise<void> {
+    activeStart = (async () => {
+      firstListSucceeded = false; // G1-10: every start begins with no known count
+      clearChoicesExpiryTimer();
+      serverId = await readServerId();
+      slug = serverId ? hostSlug(serverId) : "";
+      reporterId = deps.reporterServerId?.trim() || serverId;
+      await readConfig();
+      await attemptConnect();
+    })();
+    return activeStart;
   }
 
   const removeSettingsListener = settings.subscribe(() => {
@@ -867,7 +874,21 @@ export function createReporter(deps: ReporterDeps) {
     });
   });
 
-  function stop(): void {
+  /**
+   * A-01 (dispatch 207-A / audit-205-a): ordered, bounded, idempotent asynchronous teardown.
+   * The synchronous prefix still clears every reporter timer/listener, refuses new sampling and
+   * aborts an in-flight snapshot POST immediately (G2-RPT-03). The returned Promise<void> then:
+   *   1. signals best-effort directory release (routed/origin API dispose below awaits the same
+   *      memoized SDK handle while the origin is still open and connected),
+   *   2. awaits daemon.close() (relay: routed API release -> origin API release -> origin lean
+   *      client close; local: origin API release -> lean client close), and
+   *   3. awaits an in-flight start()/connect cancellation within a bounded budget.
+   * All SDK cleanup failures (e.g. transport already gone) are consumed here and in daemon/relay:
+   * stop() never rejects, so legacy synchronous callers that ignore the returned promise cannot
+   * produce an unhandledRejection; repeated calls return the same promise.
+   */
+  function stop(): Promise<void> {
+    if (stopPromise) return stopPromise;
     stopped = true;
     firstListSucceeded = false; // G1-10: stop drops the known-count gate with the rest of the state
     removeSettingsListener();
@@ -886,14 +907,37 @@ export function createReporter(deps: ReporterDeps) {
     snapshotDirty = false;
     observerCleanup?.();
     observerCleanup = null;
-    void subscription?.release().catch(() => {});
+    const releasingSubscription = subscription;
     subscription = null;
+    const closingDaemon = daemon;
+    daemon = null;
     stopController.abort(); // G2-RPT-03: aborts any in-flight snapshot POST immediately
     listGeneration += 1; // G2-RPT-02: invalidate any in-flight pagination and clear its window
     listWindow = null;
-    void daemon?.close().catch(() => {});
-    daemon = null;
     agents.clear();
+    const startTask = activeStart;
+    stopPromise = (async () => {
+      if (releasingSubscription) {
+        try {
+          void Promise.resolve(releasingSubscription.release()).catch(() => {});
+        } catch {
+          // A disconnected SDK handle may throw synchronously during cleanup; it is swallowed.
+        }
+      }
+      const waits: Promise<unknown>[] = [];
+      if (closingDaemon) {
+        waits.push((async () => {
+          try {
+            await closingDaemon.close();
+          } catch {
+            // Daemon/relay teardown already captures cleanup errors; never reject stop().
+          }
+        })());
+      }
+      if (startTask) waits.push(settleWithin(startTask, STOP_TEARDOWN_BUDGET_MS));
+      await Promise.allSettled(waits);
+    })().catch(() => {});
+    return stopPromise;
   }
 
   return { start, stop };

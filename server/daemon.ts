@@ -4,8 +4,9 @@ import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
 import { createHostTransportFactory, createLeanHostClient } from "@getpaseo/client/node/lean";
 import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemon-client-websocket-transport";
 import type { DaemonTransportFactory, WebSocketLike } from "@getpaseo/client/internal/daemon-client-transport-types";
-import { createSdkLogger } from "./log-hygiene.ts";
+import { redactResidualEmails } from "./log-hygiene.ts";
 import {
+  createSanitizedSdkLogger,
   assertResolutionReady,
   resolveLocalDaemonCandidates,
   resolvePaseoHome,
@@ -14,6 +15,37 @@ import {
 
 type DaemonTransport = ReturnType<DaemonTransportFactory>;
 type TransportAttemptOptions = Parameters<DaemonTransportFactory>[0];
+
+/**
+ * A-01 (dispatch 207-A / audit-205-a): explicit, bounded teardown budgets. SDK subscription
+ * release may wait on a remote host route that never answers, so every await is capped. A timeout
+ * never aborts the SDK scope (createPaseoApi gets no scope signal); the still-in-flight promise
+ * stays handled by settleWithin and the transport is closed afterwards.
+ */
+export const STOP_RELEASE_TIMEOUT_MS = 1500;
+export const STOP_CLIENT_CLOSE_TIMEOUT_MS = 1000;
+/** Outer bound for reporter.stop() waiting on an in-flight start/connect cleanup. */
+export const STOP_TEARDOWN_BUDGET_MS = STOP_RELEASE_TIMEOUT_MS * 2 + STOP_CLIENT_CLOSE_TIMEOUT_MS + 500;
+
+/**
+ * Awaits `promise` for at most `timeoutMs`. Never rejects: a rejection is consumed (so a late
+ * SDK dispose rejection past the deadline can never become an unhandledRejection). Returns true
+ * when the work settled before the deadline, false when the deadline won.
+ */
+export async function settleWithin(promise: PromiseLike<unknown> | null | undefined, timeoutMs: number): Promise<boolean> {
+  if (promise === null || promise === undefined) return true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race<boolean>([
+      Promise.resolve(promise).then(() => true, () => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), Math.max(0, timeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
 
 /** PASEO_HOME resolution (shared local-daemon-connection module; host paseo-home.js formula). */
 export function paseoHome(): string {
@@ -176,6 +208,12 @@ export function createLocalDaemonTransportFactory(home: string): DaemonTransport
 
 export interface LocalDaemon {
   api: PaseoApi;
+  /**
+   * Whether the origin lean transport currently reports "connected". Used by relay teardown to
+   * skip meaningless remote unsubscribes after the transport has already dropped; optional only
+   * for legacy test doubles that implement neither real connection.
+   */
+  isConnected?: () => boolean;
   close: () => Promise<void>;
 }
 
@@ -199,9 +237,15 @@ export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaem
     clientType: "cli",
     connectTimeoutMs: 8000,
     reconnect: { enabled: true },
-    // RPT03（派单 144-A）：自有 lean client 注入统一脱敏/节流适配器，SDK 默认 console logger
-    // 会绕过 cappedDetail/失败节流把带栈原始 Error 直写宿主 stderr 环；所有 SDK 级别都经此出口。
-    logger: createSdkLogger(),
+    // RPT03（派单 144-A）/ A-01（派单 207-A）：自有 lean client 统一使用共享模板
+    // createSanitizedSdkLogger（脱敏限流漏斗）——每条 SDK 诊断只输出一行脱敏、限长、节流文本，
+    // 绝不裸打 Error/stack/邮箱；sink 统一走 console.warn，并在出口再套本地幂等
+    // redactResidualEmails，兜住共享线性遮罩对句末标点邮箱（如 alice@example.com.）的漏网。
+    logger: createSanitizedSdkLogger({
+      maxLength: 200,
+      minLevel: "info",
+      sink: (line) => { console.warn(redactResidualEmails(line)); },
+    }),
     // G1-09 (dispatch 100-B): opt into projectless workspaces on the reporter's OWN lean
     // connection so future projectless main sessions enter the snapshot/count/alert surface.
     // Public capability path: the lean hello merges {...DEFAULT_CLIENT_CAPABILITIES,
@@ -245,13 +289,48 @@ export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaem
     await client.close().catch(() => {});
     throw abortError();
   }
-  const api = createPaseoApi(client, { signal });
+  // A-01：connect 已交付。停止信号只用于「连接尚未完成」阶段的取消保护（RPT01）；交付后必须
+  // 立即解绑，绝不能让同一个 signal 在 reporter.stop() 里抢跑关闭 origin。随后 createPaseoApi
+  // 不接收任何 scope signal：SDK 的 abort 回调会用裸 console.error 打印两份 AggregateError 整栈，
+  // API 生命周期改由下方 close() 显式按序 dispose 并吞掉断连清理异常。
+  detachAbort();
+  const api = createPaseoApi(client);
+  const isConnected = (): boolean => {
+    try {
+      return client.getConnectionState().status === "connected";
+    } catch {
+      return false;
+    }
+  };
+  let closing: Promise<void> | null = null;
+  const close = (): Promise<void> => {
+    if (closing) return closing;
+    closing = (async () => {
+      detachAbort();
+      // Ordered teardown: bounded release of the origin API handles first (while the lean client
+      // is still open; if the transport already dropped, SDK OwnedSubscriptions.release returns
+      // locally without any network frame), then close the lean client. Errors are swallowed and
+      // the dispose promise stays handled even when it settles after the deadline.
+      let disposal: PromiseLike<unknown> | null = null;
+      try {
+        disposal = api.dispose();
+      } catch {
+        disposal = null;
+      }
+      await settleWithin(disposal, STOP_RELEASE_TIMEOUT_MS);
+      let closingClient: PromiseLike<unknown> | null = null;
+      try {
+        closingClient = client.close();
+      } catch {
+        closingClient = null;
+      }
+      await settleWithin(closingClient, STOP_CLIENT_CLOSE_TIMEOUT_MS);
+    })().catch(() => {});
+    return closing;
+  };
   return {
     api,
-    close: async () => {
-      detachAbort();
-      await api.dispose().catch(() => {});
-      await client.close().catch(() => {});
-    },
+    isConnected,
+    close,
   };
 }

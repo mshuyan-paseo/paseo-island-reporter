@@ -379,3 +379,26 @@ test('O1: an identity present at boot arms no extra re-read timer', async () => 
   h.manager.stop();
   assert.deepEqual(h.timers.pendingIntervals(), []);
 });
+
+test('C-03/EMAIL3: relay-manager starting/diagnostic logs mask ordinary alice@example.com labels', async () => {
+  const events = [];
+  const logs = [];
+  const settings = fakeSettings({ ...baseValues, relayHosts: 'srv_MAIL=alice@example.com' });
+  const manager = createRelayManager({
+    settings,
+    log: (m) => logs.push(m),
+    createReporterImpl: fakeReporterFactory(events),
+    connectRouted: async () => fakeDaemon([]),
+    readLocalServerIdImpl: async () => 'srv_LOCAL',
+  });
+  manager.start();
+  await settle();
+  const startLine = logs.find((m) => m.includes('Relay instance starting'));
+  assert.ok(startLine, 'relay startup diagnostic was emitted');
+  assert.ok(startLine.includes('server=srv_MAIL'), 'safe serverId stays visible for diagnostics');
+  assert.ok(!startLine.includes('alice'), `ordinary email local part leaked: ${startLine}`);
+  assert.ok(!startLine.includes('alice@example.com'), `ordinary email leaked: ${startLine}`);
+  assert.ok(!startLine.includes('example.com'), `ordinary email domain leaked: ${startLine}`);
+  assert.ok(startLine.includes('[邮箱已隐藏]'), `email must be replaced by the shared placeholder: ${startLine}`);
+  await manager.stop();
+});
