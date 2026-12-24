@@ -10,7 +10,15 @@ import { fileURLToPath } from 'node:url';
 import { classifyState, readActiveUnstalledGoal, RETRY_PLAN_STALE_GRACE_MS } from '../server/classify.ts';
 import { SessionTracker } from '../server/transitions.ts';
 import { SESSION_WORKBENCH_GOAL_CONTRACT } from '../shared/session-workbench-goal-contract.generated.ts';
-import { buildSessionWorkbenchGoalFixture, renderGoalContractModule, resolveWorkbenchRoot, R57_BASE } from './sw-goal-fixture.mjs';
+import {
+  buildSessionWorkbenchGoalFixture,
+  renderGoalContractModule,
+  resolveWorkbenchRoot,
+  workbenchAvailable,
+  normalizeGoalFixtureForComparison,
+  normalizeGoalProvenanceText,
+  R57_BASE,
+} from './sw-goal-fixture.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SW_ROOT = resolveWorkbenchRoot();
@@ -31,14 +39,45 @@ const plainIdle = (doc, id = 'a') => withGoal(doc, { id, title: id, status: 'idl
 const running = (doc, id = 'a') => withGoal(doc, { id, title: id, status: 'running' });
 const clone = value => JSON.parse(JSON.stringify(value));
 
-test('154-B/R57 跨仓漂移守卫：当前 session-workbench 引擎真实输出与夹具及生成契约逐字一致', async () => {
-  const fresh = await buildSessionWorkbenchGoalFixture(SW_ROOT);
-  assert.deepEqual(fresh, fixture, '若本用例变红：工作台写出的目标事实已变化，必须同步更新 reporter 契约与夹具，不可只改 JSON 凑绿');
+test('154-B/R57 跨仓漂移守卫：当前 session-workbench 引擎真实输出与夹具及生成契约逐字一致', async (t) => {
   // 文件换行不是契约内容：Windows checkout（core.autocrlf=true）会把已提交的生成模块写成 CRLF，
-  // 而生成器输出 LF；比较前统一为 LF，避免门禁因工作树换行策略假红，同时保留逐字比对。
+  // 而生成器输出 LF；比较前统一为 LF。
   const asLf = (text) => text.replace(/\r\n/g, '\n');
-  assert.equal(asLf(readFileSync(join(HERE, '../shared/session-workbench-goal-contract.generated.ts'), 'utf8')), asLf(renderGoalContractModule(fresh.contract)), '生成契约必须与真实引擎 schema/decide 推导结果逐字一致，禁止手抄原因集合');
-  assert.deepEqual(SESSION_WORKBENCH_GOAL_CONTRACT, { source: fresh.contract.source, stopReasons: fresh.contract.stopReasons, terminalStopReasons: fresh.contract.terminalStopReasons, retryModes: fresh.contract.retryModes, manualStopReasons: fresh.contract.manualStopReasons, confirmationWindowMs: fresh.contract.confirmationWindowMs, retryPlanStaleGraceMs: fresh.contract.retryPlanStaleGraceMs });
+  const generatedPath = join(HERE, '../shared/session-workbench-goal-contract.generated.ts');
+  const contractFields = (contract) => ({
+    source: normalizeGoalProvenanceText(contract.source),
+    stopReasons: contract.stopReasons,
+    terminalStopReasons: contract.terminalStopReasons,
+    retryModes: contract.retryModes,
+    manualStopReasons: contract.manualStopReasons,
+    confirmationWindowMs: contract.confirmationWindowMs,
+    retryPlanStaleGraceMs: contract.retryPlanStaleGraceMs,
+  });
+  const importedContract = () => ({
+    ...SESSION_WORKBENCH_GOAL_CONTRACT,
+    source: normalizeGoalProvenanceText(SESSION_WORKBENCH_GOAL_CONTRACT.source),
+  });
+
+  if (!workbenchAvailable(SW_ROOT)) {
+    // 独立克隆/打包检出没有邻仓 session-workbench 时无法现场运行真实引擎重生成：这是环境边界而非契约漂移。
+    // 仍离线校验已提交夹具与生成契约互相一致，再显式 skip 真实引擎对照（不伪装成通过，也不误报红）。
+    const committedModule = normalizeGoalProvenanceText(asLf(readFileSync(generatedPath, 'utf8')));
+    assert.equal(committedModule, normalizeGoalProvenanceText(asLf(renderGoalContractModule(fixture.contract))), '离线守卫：已提交生成契约模块必须与已提交夹具的契约逐字一致');
+    assert.deepEqual(importedContract(), contractFields(fixture.contract), '离线守卫：导入的生成契约必须与已提交夹具记录的契约一致');
+    t.skip(`session-workbench 邻仓真实引擎源码不可用（${SW_ROOT}）；已保留夹具/生成契约离线一致性校验，设置 SESSION_WORKBENCH_ROOT 指向工作台工作树后启用实时跨仓漂移对照`);
+    return;
+  }
+
+  const fresh = await buildSessionWorkbenchGoalFixture(SW_ROOT);
+  // 仅归一化来源标签中的邻仓提交号（dev 前进但契约未变不再反复刷夹具）与 contract.swRoot 的本机工作树路径；
+  // 其余 16 个引擎场景、1 个兼容向量、契约 schema/decide 推导值仍逐字段严格 deepEqual，真实漂移照旧变红。
+  assert.deepEqual(normalizeGoalFixtureForComparison(fresh), normalizeGoalFixtureForComparison(fixture), '若本用例变红：工作台写出的目标事实或契约已变化，必须同步更新 reporter 契约与夹具，不可只改 JSON 凑绿（仅来源提交号与工作树路径归一化）');
+  assert.equal(
+    normalizeGoalProvenanceText(asLf(readFileSync(generatedPath, 'utf8'))),
+    normalizeGoalProvenanceText(asLf(renderGoalContractModule(fresh.contract))),
+    '生成契约必须与真实引擎 schema/decide 推导结果逐字一致（仅来源提交号归一化），禁止手抄原因集合',
+  );
+  assert.deepEqual(importedContract(), contractFields(fresh.contract), '导入的生成契约必须与真实引擎推导结果一致（来源提交号归一化，其余字段严格相等）');
   assert.ok(currentDocs.size >= 14);
   for (const [id, doc] of currentDocs) {
     assert.equal(Object.prototype.hasOwnProperty.call(doc, 'loop'), false, `${id}: 新版工作台不再写旧 loop`);

@@ -348,11 +348,16 @@ export function createReporter(deps: ReporterDeps) {
    * recompute so new cards, submissions, withdrawals, removals and deadline changes refresh or
    * clear it. The delay is bounded to CHOICES_EXPIRY_MAX_DELAY_MS; a chunk that fires while
    * cards are still pending simply recomputes and re-arms for the remaining time.
+   *
+   * `atNow` must be the exact clock sample that the caller used to classify the sessions. Reading
+   * the clock again here could cross a card's `expiresAt` between classification (still pending)
+   * and scheduling (no pending card left): the live timer would be cleared and never re-armed,
+   * leaving the orange waiting state stuck until the next external event or heartbeat. One sample
+   * makes "classified as pending" and "timer armed for it" mutually consistent.
    */
-  function scheduleChoicesExpiry(): void {
+  function scheduleChoicesExpiry(atNow: number): void {
     clearChoicesExpiryTimer();
     if (stopped) return;
-    const atNow = now();
     const earliest = earliestPendingChoicesExpiry(atNow);
     if (earliest === null) return;
     const remaining = earliest - atNow;
@@ -392,11 +397,15 @@ export function createReporter(deps: ReporterDeps) {
 
   function recompute(immediateOnChange = false): void {
     if (stopped) return;
-    const result = tracker.reconcile([...agents.values()], now(), serverId || undefined);
+    // R50: one clock sample drives classification, the alert token and expiry scheduling. A second
+    // `now()` read after reconcile could land on/after `expiresAt` while the classification sample
+    // was still before it, dropping the re-arm for a card that was just shown as waiting.
+    const atNow = now();
+    const result = tracker.reconcile([...agents.values()], atNow, serverId || undefined);
     currentSessions = result.sessions;
     if (result.transitions.length > 0) {
       for (const t of result.transitions) pendingAlertSources.set(t.agent_id, t.to);
-      activeAlertToken = `${now()}-${++alertSeq}`;
+      activeAlertToken = `${atNow}-${++alertSeq}`;
       prunePendingAlerts();
       flushImmediately();
     } else {
@@ -406,7 +415,7 @@ export function createReporter(deps: ReporterDeps) {
         else scheduleSnapshot();
       }
     }
-    scheduleChoicesExpiry();
+    scheduleChoicesExpiry(atNow);
     if (!canReport() && !warnedDisabled) {
       warnedDisabled = true;
       log("Reporting idle: enabled/haUrl/haToken/serverId not all set");

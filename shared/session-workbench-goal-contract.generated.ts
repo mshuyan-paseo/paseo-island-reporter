@@ -2,7 +2,7 @@
 // 唯一来源：工作台 shared/goal/contracts.ts 的 schema + shared/goal/runtime.ts decide() 真实行为；
 // 禁止手改本文件。运行 `node tests/sw-goal-fixture.mjs --update` 重新生成，跨仓漂移守卫逐字比对。
 export const SESSION_WORKBENCH_GOAL_CONTRACT = {
-  "source": "paseo-session-workbench f6683b0 shared/goal/contracts.ts goalStopReasonSchema/goalRetryPlanSchema + shared/goal/runtime.ts decide() 探针",
+  "source": "paseo-session-workbench 10c5ca0 shared/goal/contracts.ts goalStopReasonSchema/goalRetryPlanSchema + shared/goal/runtime.ts decide() 探针",
   "stopReasons": [
     "user_stopped",
     "user_paused",

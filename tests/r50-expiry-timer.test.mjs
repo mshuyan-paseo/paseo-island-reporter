@@ -78,22 +78,31 @@ function fakeTimers() {
   };
 }
 
-/** Real host timers wrapped only to observe active handles (used by the real-timer expiry tests). */
+/** Real host timers wrapped only to observe active handles and which timer callback is currently executing. */
 function realTrackingTimers() {
   const active = new Map();
   let id = 0;
+  let firing = null;
   return {
     active,
+    get firing() { return firing; },
     setTimeout(fn, ms) {
       const h = { id: ++id, kind: 'timeout', ms };
-      h.real = setTimeout(() => { active.delete(h.id); fn(); }, ms);
+      h.real = setTimeout(() => {
+        active.delete(h.id);
+        firing = h;
+        try { fn(); } finally { firing = null; }
+      }, ms);
       active.set(h.id, h);
       return h;
     },
     clearTimeout(h) { if (h && active.has(h.id)) { active.delete(h.id); clearTimeout(h.real); } },
     setInterval(fn, ms) {
       const h = { id: ++id, kind: 'interval', ms };
-      h.real = setInterval(() => { fn(); }, ms);
+      h.real = setInterval(() => {
+        firing = h;
+        try { fn(); } finally { firing = null; }
+      }, ms);
       active.set(h.id, h);
       return h;
     },
@@ -144,7 +153,11 @@ function harness(initialAgents, options = {}) {
     settings,
     log: (m) => logs.push(m),
     connect: async () => daemon,
-    fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body), at: Date.now() }); return { ok: true, status: 200 }; },
+    fetchImpl: async (url, init) => {
+      const timer = timers.firing ? { id: timers.firing.id, kind: timers.firing.kind, ms: timers.firing.ms } : null;
+      calls.push({ url, body: JSON.parse(init.body), at: Date.now(), timer });
+      return { ok: true, status: 200 };
+    },
     timers,
     now,
     readServerId: async () => 'srv_R50',
@@ -377,6 +390,96 @@ test('R50 timer: expiry beyond the 32-bit setTimeout range is armed in bounded c
   assert.equal(h.timers.pendingTimeouts(), 0);
 });
 
+test('R50 timer: expiry callback firing just before the wall-clock deadline stays armed from its sample and reports at expiry', async () => {
+  const t = NOW + 1000;
+  const delay = 180;
+  const expiresAt = t + delay;
+  let clock = t;
+  let crossing = false;
+  let crossingCalls = 0;
+  const now = () => {
+    if (!crossing) return clock;
+    crossingCalls += 1;
+    return crossingCalls === 1 ? expiresAt - 1 : expiresAt;
+  };
+  const h = harness([], { now });
+  try {
+    await h.reporter.start();
+    h.upsert(withChoices(agent('a', 'running'), choicesDoc([card({ expiresAt })])));
+    await settle();
+    assert.equal(h.calls.length, 1, 'waiting alert delivered immediately');
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [delay], 'expiry timer armed for the full remaining delay');
+
+    // The real host timer can fire a hair early relative to the wall clock: the reconcile sample is
+    // still inside the pending window (expiresAt - 1), while the clock ticks onto expiresAt before a
+    // second, independent scheduling read would happen.
+    crossing = true;
+    h.timers.fireTimeout(delay);
+    await settle();
+    assert.deepEqual(h.timers.pendingDelays(), [1], 'the still-pending reconcile sample keeps one timer armed for the exact remaining 1ms');
+    assert.equal(h.calls.length, 1, 'nothing is reported before the card actually expires');
+
+    crossing = false;
+    clock = expiresAt;
+    h.timers.fireTimeout(1);
+    await settle();
+    assert.equal(h.calls.length, 2, 'deadline report fires without any new agent event');
+    const last = h.calls.at(-1).body;
+    assert.equal(last.state, '1');
+    assert.equal(last.attributes.sessions[0].state, 'running');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'expired timer is not re-armed');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R50 timer: a recompute that samples just before expiry and arms after it must not drop the live expiry timer', async () => {
+  const t = NOW + 1000;
+  const delay = 180;
+  const expiresAt = t + delay;
+  let clock = t;
+  let crossing = false;
+  let crossingCalls = 0;
+  const now = () => {
+    if (!crossing) return clock;
+    crossingCalls += 1;
+    return crossingCalls === 1 ? expiresAt - 1 : expiresAt;
+  };
+  const h = harness([], { now });
+  const running = agent('a', 'running');
+  try {
+    await h.reporter.start();
+    h.upsert(withChoices(running, choicesDoc([card({ expiresAt })])));
+    await settle();
+    assert.equal(h.calls.length, 1, 'waiting alert delivered immediately');
+    assert.deepEqual(h.timers.pendingDelays(), [delay], 'expiry timer armed while waiting');
+
+    // An unrelated upsert is delivered 1ms before the deadline: reconcile still classifies the card
+    // as pending (waiting -> waiting), but the wall clock crosses expiresAt before the timer would
+    // be re-armed. The existing timer must be refreshed from the same sample, never cleared and lost.
+    crossing = true;
+    h.upsert(withChoices(running, choicesDoc([card({ expiresAt })])));
+    await settle();
+    assert.deepEqual(h.timers.pendingDelays(), [1], 'expiry timer is re-armed for the remaining 1ms from the reconcile sample instead of being cleared and lost');
+    assert.equal(h.calls.length, 1, 'unchanged waiting state posts nothing extra');
+
+    crossing = false;
+    clock = expiresAt;
+    h.timers.fireTimeout(1);
+    await settle();
+    assert.equal(h.calls.length, 2, 'the kept timer reports expiry with no further events');
+    const last = h.calls.at(-1).body;
+    assert.equal(last.state, '1');
+    assert.equal(last.attributes.sessions[0].state, 'running');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'expired timer is not re-armed');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
 // --- Real timer expiry without any new agent_update event -------------------------------------
 
 test('R50 timer: real timer expiry with no new events recomputes and reports exit from waiting', async () => {
@@ -394,18 +497,32 @@ test('R50 timer: real timer expiry with no new events recomputes and reports exi
     assert.equal(h.calls[0].body.attributes.sessions[0].state, 'waiting');
     assert.equal(h.calls[0].body.state, '1');
     assert.ok(h.calls[0].body.attributes.alert_token, 'waiting alert token delivered');
+    assert.equal(h.calls[0].timer, null, 'waiting alert was emitted by the upsert transition itself, not by a timer callback');
+    const armedTimeouts = [...timers.active.values()].filter((handle) => handle.kind === 'timeout');
+    assert.equal(armedTimeouts.length, 1, 'exactly one real timeout (the card expiry) is armed while waiting');
+    const expiryTimer = armedTimeouts[0];
+    assert.ok(expiryTimer.ms > 0 && expiryTimer.ms <= 180, `expiry timeout armed for the remaining card lifetime (got ${expiryTimer.ms}ms)`);
 
     // Only the real expiry timer can produce the next report (heartbeat is 60s, debounce 1s).
-    assert.equal(await waitFor(() => h.calls.length >= 2, 1500), true, 'real timer must trigger recompute and report without any new event');
+    // The observation budget is deliberately load-tolerant: host CPU contention may deschedule this
+    // process, which delays the test's polling but must not be mistaken for a late production report.
+    // Promptness is asserted causally below from the timer callback that actually emitted the POST.
+    assert.equal(await waitFor(() => h.calls.length >= 2, 10_000), true, 'real timer must trigger recompute and report without any new event');
     await settle();
     assert.equal(h.calls.length, 2, 'exactly one expiry report');
-    const last = h.calls.at(-1).body;
+    const expiryCall = h.calls[1];
+    const last = expiryCall.body;
     assert.equal(last.state, '1');
     assert.equal(last.attributes.sessions.length, 1);
     assert.equal(last.attributes.sessions[0].id, 'a');
     assert.equal(last.attributes.sessions[0].state, 'running', 'expired orange reverts to the original running state');
-    assert.ok(Date.now() >= expiresAt, 'reported only after the card actually expired');
-    assert.ok(Date.now() - upsertedAt < 900, 'expiry reported promptly on the timer, not via 1s debounce or 60s heartbeat');
+    assert.ok(expiryCall.at >= expiresAt, 'reported only after the card actually expired');
+    // Causal promptness: the second POST was started synchronously inside a real timeout callback
+    // whose delay is bounded by this card's remaining lifetime. It therefore came from the expiry
+    // timer itself, not from the 1s debounce, the 3s/8s/15s snapshot retry or the 60s heartbeat interval.
+    assert.ok(expiryCall.timer !== null && expiryCall.timer.kind === 'timeout', `expiry report must be emitted from an expiry timeout callback (got ${JSON.stringify(expiryCall.timer)})`);
+    assert.ok(expiryCall.timer.ms > 0 && expiryCall.timer.ms <= expiryTimer.ms, `expiry callback delay ${expiryCall.timer.ms}ms must stay within the armed expiry remainder ${expiryTimer.ms}ms`);
+    assert.equal(timers.pendingTimeouts(), 0, 'the expiry timeout is not re-armed after the card expired');
   } finally {
     h.reporter.stop();
   }

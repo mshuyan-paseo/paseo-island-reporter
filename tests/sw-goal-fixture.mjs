@@ -1,9 +1,10 @@
 // 跨仓契约夹具生成器：直接运行待发版 session-workbench 的真实 GoalEngine 写出的持久化文档。
 // 不手写猜测新版字段；reporter 测试在运行时调用本函数，与已提交夹具/生成契约对照以防两仓字段漂移。
 // R57 夹具由 SESSION_WORKBENCH_ROOT 指向的真实引擎（生产 cadence/真实定时器路径，假时钟仅用于推进时间）生成；
-// provenance/source 动态记录该工作树 git HEAD 短提交，避免沿用旧提交号造成来源误标；跨仓守卫按同一真实工作树重生成比对。
+// provenance/source 动态记录该工作树 git HEAD 短提交，避免沿用旧提交号造成来源误标；跨仓守卫按同一真实工作树重生成，
+// 比较前只归一化来源标签里的工作树路径与提交号（非契约内容），字段/取值/判定漂移仍逐项严格比对。
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
@@ -333,6 +334,49 @@ export function resolveWorkbenchRoot(swRoot) {
   return resolve(HERE, HERE.includes('/.work/') || HERE.includes('\\.work\\') ? '../../../../session-workbench' : '../../session-workbench');
 }
 
+const WORKBENCH_SOURCES = [
+  'server/goal/engine.ts',
+  'server/metadata-tx.ts',
+  'shared/goal/contracts.ts',
+  'shared/goal/runtime.ts',
+];
+
+/** True when swRoot contains the real session-workbench sources the fixture generator imports. */
+export function workbenchAvailable(swRoot) {
+  try {
+    return WORKBENCH_SOURCES.every((rel) => existsSync(join(swRoot, rel)));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Provenance labels record the sibling worktree path and its current HEAD commit for traceability.
+ * Neither is part of the cross-repo contract: a clone may live at another path, and the neighbor's
+ * dev branch can advance without changing any goal fact. Normalize only those two metadata pieces
+ * before comparing generated artifacts; every schema field, scenario document, decision and
+ * timestamp stays strictly compared, so any real contract drift still turns the guard red.
+ */
+export function normalizeGoalProvenanceText(text) {
+  return typeof text === 'string' ? text.replace(/paseo-session-workbench [^\s]+/g, 'paseo-session-workbench <revision>') : text;
+}
+
+export function normalizeGoalFixtureForComparison(fixture) {
+  const normalized = JSON.parse(JSON.stringify(fixture));
+  if (typeof normalized.producer === 'string') normalized.producer = normalizeGoalProvenanceText(normalized.producer);
+  if (normalized.contract && typeof normalized.contract === 'object') {
+    if (typeof normalized.contract.source === 'string') normalized.contract.source = normalizeGoalProvenanceText(normalized.contract.source);
+    if (typeof normalized.contract.swRoot === 'string') normalized.contract.swRoot = '<swRoot>';
+  }
+  for (const scenario of normalized.scenarios ?? []) {
+    if (typeof scenario.provenance === 'string') scenario.provenance = normalizeGoalProvenanceText(scenario.provenance);
+  }
+  for (const entry of normalized.compatibility ?? []) {
+    if (typeof entry.provenance === 'string') entry.provenance = normalizeGoalProvenanceText(entry.provenance);
+  }
+  return normalized;
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const swRoot = resolveWorkbenchRoot(process.argv[2] && process.argv[2] !== '--update' ? process.argv[2] : undefined);
   const fresh = await buildSessionWorkbenchGoalFixture(swRoot);
@@ -345,7 +389,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(`[sw-goal-fixture] wrote ${fresh.scenarios.length} engine-generated scenarios + terminal(${fresh.contract.terminalStopReasons.join(', ')}) from ${swRoot}`);
   } else {
     const committed = JSON.parse(readFileSync(join(HERE, 'fixtures/session-workbench-goal-docs.json'), 'utf8'));
-    if (JSON.stringify(fresh) !== JSON.stringify(committed)) throw new Error('engine output differs from committed fixture');
-    console.log(`[sw-goal-fixture] OK ${fresh.scenarios.length} scenarios from ${swRoot}`);
+    if (JSON.stringify(normalizeGoalFixtureForComparison(fresh)) !== JSON.stringify(normalizeGoalFixtureForComparison(committed))) {
+      throw new Error('engine output differs from committed fixture (contract content drift; only provenance revision and worktree path are normalized)');
+    }
+    console.log(`[sw-goal-fixture] OK ${fresh.scenarios.length} scenarios from ${swRoot} (provenance revision/worktree path normalized)`);
   }
 }
