@@ -195,3 +195,70 @@ test('220-M reporter: clip@2x.mov resource name stays verbatim and idempotent th
   assert.deepEqual(emitProductionWarn(new Error(asset), 'notify'), lines, '220-M production SDK logger idempotent on clip@2x.mov');
   assert.ok(!lines[0].includes('[邮箱已隐藏]'), '220-M production SDK logger does not mis-mask clip@2x.mov');
 });
+
+// 派单 224-M（共享母版邮箱脱敏默认遮蔽 + 三类整域名例外）：混写变音符 IDN、版本前缀真实 TLD、
+// 预发布词表外的真实 TLD、com1 类数字尾标签一律整封遮蔽；完整版本、资源扩展名、数字密度资源名
+// 与非邮箱令牌保持原样。reporter 生产等价 SDK logger 与本地漏斗只经共享母版并精确幂等。
+const EMAIL_CASES_224M = [
+  ['alice@example.vermögensberater', '[邮箱已隐藏]'],
+  ['alice@example.vermögensberatung.', '[邮箱已隐藏].'],
+  ['alice@v1.2.3-rc.example.com', '[邮箱已隐藏]'],
+  ['SMTP rejected alice@v2.0.0-beta.example.com.', 'SMTP rejected [邮箱已隐藏].'],
+  ['pkg@1.2.3-rc.dev', '[邮箱已隐藏]'],
+  ['pkg@1.2.3-rc.next', '[邮箱已隐藏]'],
+  ['alice@v1.2.3-rc.example.zip', '[邮箱已隐藏]'],
+  ['alice@example.com1', '[邮箱已隐藏]'],
+  ['SMTP rejected alice@example.com1.', 'SMTP rejected [邮箱已隐藏].'],
+  ['contact alice@example.co1m now', 'contact [邮箱已隐藏] now'],
+  ['contact alice@example.com2024年', 'contact [邮箱已隐藏]年'],
+  ['alice@example.com1-please', '[邮箱已隐藏]-please'],
+];
+const productionSdkLine224M = (expected) => `[sdk:warn] notify {"err":{"name":"Error","message":${JSON.stringify(expected)}}}`;
+
+test('224-M reporter: production SDK logger and local funnels mask mixed IDN, version-prefixed real TLD and digit-suffix labels exactly and idempotently', () => {
+  for (const [input, expected] of EMAIL_CASES_224M) {
+    assert.equal(redactSensitive(input), expected, `224-M redactSensitive exact output for ${input}`);
+    assert.equal(errorDetail(new Error(input)), `Error: ${expected}`, `224-M errorDetail exact output for ${input}`);
+    assert.equal(cappedDetail(new Error(input), 200), `Error: ${expected}`, `224-M cappedDetail exact output for ${input}`);
+    assert.equal(formatSdkLog(new Error(input), 'notify', 200), `notify Error: ${expected}`, `224-M formatSdkLog exact output for ${input}`);
+    const lines = emitProductionWarn(new Error(input), 'notify');
+    assert.deepEqual(lines, [productionSdkLine224M(expected)], `224-M production SDK logger exact single line for ${input}`);
+    assert.ok(!expected.includes(input), `224-M no raw address survives for ${input}: ${expected}`);
+    assert.equal(redactSensitive(expected), expected, `224-M redactSensitive idempotent for ${input}`);
+    assert.equal(errorDetail(new Error(expected)), `Error: ${expected}`, `224-M errorDetail idempotent for ${input}`);
+    assert.equal(cappedDetail(new Error(expected), 200), `Error: ${expected}`, `224-M cappedDetail idempotent for ${input}`);
+    assert.equal(formatSdkLog(new Error(expected), 'notify', 200), `notify Error: ${expected}`, `224-M formatSdkLog idempotent for ${input}`);
+    assert.deepEqual(emitProductionWarn(new Error(expected), 'notify'), lines, `224-M production SDK logger idempotent for ${input}`);
+  }
+});
+
+test('224-M reporter: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim', () => {
+  const masks = ['[邮箱已隐藏]', '<REDACTED_EMAIL>', '[REDACTED]', '[redacted]'];
+  for (const input of [
+    'report@example.docx',
+    'photo@1.5x.png',
+    'clip@2x.mov',
+    'data@2x.map',
+    'icon@example.woff2',
+    'pkg@2.0.0-beta.1',
+    'pkg@1.3.0-rc',
+    'pkg@1.2.3',
+    'actions/checkout@v4.1.1',
+    'left-pad@1.3.0-rc',
+    'alice@example.c',
+    'alice@example.com1.2',
+  ]) {
+    assert.equal(redactSensitive(input), input, `224-M redactSensitive keeps ${input}`);
+    assert.equal(errorDetail(new Error(input)), `Error: ${input}`, `224-M errorDetail keeps ${input}`);
+    assert.equal(cappedDetail(new Error(input), 200), `Error: ${input}`, `224-M cappedDetail keeps ${input}`);
+    assert.equal(formatSdkLog(new Error(input), 'notify', 200), `notify Error: ${input}`, `224-M formatSdkLog keeps ${input}`);
+    const lines = emitProductionWarn(new Error(input), 'notify');
+    assert.equal(lines.length, 1, `224-M production SDK logger emits exactly one line for ${input}`);
+    assert.ok(lines[0].includes(input), `224-M production SDK logger keeps ${input}: ${lines[0]}`);
+    for (const mask of masks) {
+      assert.ok(!lines[0].includes(mask), `224-M production SDK logger does not emit ${mask} for ${input}: ${lines[0]}`);
+    }
+    assert.equal(redactSensitive(input), input, `224-M redactSensitive idempotent on ${input}`);
+    assert.deepEqual(emitProductionWarn(new Error(input), 'notify'), lines, `224-M production SDK logger idempotent on ${input}`);
+  }
+});
