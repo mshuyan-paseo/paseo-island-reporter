@@ -29,73 +29,17 @@ const LOG_REDACTION: RedactPrivateTextOptions = {
   redactEmails: true,
 };
 
-const RESIDUAL_EMAIL_PLACEHOLDER = "[邮箱已隐藏]";
-
-function isResidualEmailLocalChar(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-    || code === 46 || code === 95 || code === 37 || code === 43 || code === 45;
-}
-
-function isResidualEmailDomainChar(code: number): boolean {
-  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-    || code === 46 || code === 45;
-}
-
-/**
- * C-03 follow-up (dispatch 207-A): local idempotent residual-email guard. The shared synced
- * `redactPrivateText` linear masker treats "." as a domain character, so a normal address directly
- * followed by sentence punctuation (for example "mail alice@example.com.") fails its trailing-TLD
- * test and would survive verbatim. This reporter-local boundary guard (synced shared modules are
- * intentionally left untouched) trims trailing dots/hyphens from the candidate domain, masks the
- * address as `[邮箱已隐藏]`, and leaves the punctuation in place. It is linear, requires an "@" and
- * a 2+ letter alphabetic TLD, and is idempotent because the placeholder contains no "@".
- */
-export function redactResidualEmails(text: string): string {
-  if (typeof text !== "string" || text.indexOf("@") < 0) return text;
-  let out = "";
-  let last = 0;
-  let at = text.indexOf("@");
-  while (at >= 0) {
-    let start = at;
-    while (start > last && isResidualEmailLocalChar(text.charCodeAt(start - 1))) start -= 1;
-    let end = at + 1;
-    while (end < text.length && isResidualEmailDomainChar(text.charCodeAt(end))) end += 1;
-    let trimmedEnd = end;
-    while (trimmedEnd > at + 1) {
-      const code = text.charCodeAt(trimmedEnd - 1);
-      if (code === 46 || code === 45) trimmedEnd -= 1;
-      else break;
-    }
-    const domain = text.slice(at + 1, trimmedEnd);
-    const lastDot = domain.lastIndexOf(".");
-    let tldLength = 0;
-    for (let index = lastDot + 1; index < domain.length; index += 1) {
-      const code = domain.charCodeAt(index);
-      if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) tldLength += 1;
-      else { tldLength = -1; break; }
-    }
-    const valid = start < at && lastDot > 0 && tldLength >= 2;
-    if (valid) {
-      out += text.slice(last, start) + RESIDUAL_EMAIL_PLACEHOLDER;
-      last = trimmedEnd;
-      at = text.indexOf("@", trimmedEnd);
-    } else {
-      at = text.indexOf("@", at + 1);
-    }
-  }
-  return last === 0 ? text : out + text.slice(last);
-}
-
 /**
  * Redacts private text (absolute paths, credential material and emails) from any log/diagnostic
  * value via the shared module. Accepts strings and Error objects so every caller/test shape is safe.
+ * Dispatch 215-B: the 213-M shared master trims sentence punctuation before TLD validation and
+ * masks before capping, so the former reporter-local residual-email guard is retired.
  */
 export function redactSensitive(text: unknown): string {
   const input = text instanceof Error ? text.message : typeof text === "string" ? text : String(text ?? "");
-  // Shared authority first (paths -> credentials -> emails), then catch only what its linear email
-  // masker missed because of trailing sentence punctuation. Never pre-mask before shared URL/userinfo
-  // redaction: "https://user:pw@host" must still become "https://[REDACTED]@host".
-  return redactResidualEmails(redactPrivateText(input, LOG_REDACTION));
+  // Shared authority only (paths -> credentials -> emails). Never pre-mask before shared
+  // URL/userinfo redaction: "https://user:pw@host" must still become "https://[REDACTED]@host".
+  return redactPrivateText(input, LOG_REDACTION);
 }
 
 /** Raw structural error detail (name + message + undici cause code/message) before redaction. */
@@ -130,11 +74,10 @@ export function errorDetail(err: unknown): string {
  */
 export function cappedDetail(err: unknown, cap = 200): string {
   if (cap <= 0) return "";
-  // Redact fully (shared authority + residual sentence-final email guard) BEFORE capping so no
-  // partial email can straddle the boundary, then apply the shared strict cap/marker contract to
-  // the already-redacted text (redaction is idempotent).
-  const redacted = redactResidualEmails(redactPrivateText(rawErrorDetail(err), LOG_REDACTION));
-  return redactPrivateText(redacted, {
+  // Shared authority redacts (paths -> credentials -> emails, including sentence-final punctuation)
+  // inside the same call BEFORE applying the strict cap/marker contract, so no partial email can
+  // straddle the boundary.
+  return redactPrivateText(rawErrorDetail(err), {
     ...LOG_REDACTION,
     maxLength: cap,
     truncationMarker: TRUNCATION_MARKER,
@@ -207,7 +150,7 @@ export interface ThrottledSdkLogger extends SdkLogger {
  * 时钟时间与 UUID；空白折叠。普通消息文字（含业务固定编号）保留原样。
  */
 export function stableSdkMessageKey(msg: string): string {
-  let key = redactResidualEmails(redactPrivateText(String(msg ?? ""), { ...LOG_REDACTION }));
+  let key = redactPrivateText(String(msg ?? ""), { ...LOG_REDACTION });
   key = key
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, "<time>")

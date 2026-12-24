@@ -4,7 +4,6 @@ import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
 import { createHostTransportFactory, createLeanHostClient } from "@getpaseo/client/node/lean";
 import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemon-client-websocket-transport";
 import type { DaemonTransportFactory, WebSocketLike } from "@getpaseo/client/internal/daemon-client-transport-types";
-import { redactResidualEmails } from "./log-hygiene.ts";
 import {
   createSanitizedSdkLogger,
   assertResolutionReady,
@@ -239,12 +238,12 @@ export async function connectLocalDaemon(signal: AbortSignal): Promise<LocalDaem
     reconnect: { enabled: true },
     // RPT03（派单 144-A）/ A-01（派单 207-A）：自有 lean client 统一使用共享模板
     // createSanitizedSdkLogger（脱敏限流漏斗）——每条 SDK 诊断只输出一行脱敏、限长、节流文本，
-    // 绝不裸打 Error/stack/邮箱；sink 统一走 console.warn，并在出口再套本地幂等
-    // redactResidualEmails，兜住共享线性遮罩对句末标点邮箱（如 alice@example.com.）的漏网。
+    // 绝不裸打 Error/stack/邮箱；派单 215-B 起 213-M 共享母版先在限长前统一脱敏（含句末标点
+    // 邮箱如 alice@example.com.），本仓仅保留 console.warn 单行 sink，不再叠加局部邮箱兜底。
     logger: createSanitizedSdkLogger({
       maxLength: 200,
       minLevel: "info",
-      sink: (line) => { console.warn(redactResidualEmails(line)); },
+      sink: (line) => { console.warn(line); },
     }),
     // G1-09 (dispatch 100-B): opt into projectless workspaces on the reporter's OWN lean
     // connection so future projectless main sessions enter the snapshot/count/alert surface.

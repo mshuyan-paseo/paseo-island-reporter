@@ -5,7 +5,7 @@
 // Redaction still runs BEFORE capping, so no partial secret survives the boundary.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { cappedDetail, createSdkLogger, errorDetail, formatSdkLog, redactResidualEmails, redactSensitive, shouldLogFailure } from '../server/log-hygiene.ts';
+import { cappedDetail, createSdkLogger, errorDetail, formatSdkLog, redactSensitive, shouldLogFailure } from '../server/log-hygiene.ts';
 import { createSanitizedSdkLogger, redactAndCapLog } from '../server/local-daemon-connection.ts';
 
 // 派单 144-A：共享模块按设计把 >=32 位的连续字母数字秘密样式串遮成 [REDACTED]；截断边界测试
@@ -152,10 +152,10 @@ test('C-03/EMAIL2: shared createSanitizedSdkLogger masks ordinary alice@example.
   for (const [index, line] of defaultLines.entries()) assertNoOrdinaryEmail(line, `createSanitizedSdkLogger default sink line ${index + 1}`);
 });
 
-test('C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com are masked by the local residual-email fallback at every reporter exit', () => {
-  // Shared linear masker leak (reported by lead): trailing "." made the TLD test fail. The local
-  // idempotent fallback in log-hygiene must catch it before/after capping; daemon.ts wraps the
-  // shared template logger sink with the same guard.
+test('C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com are masked by the shared 213-M master at every reporter exit', () => {
+  // Dispatch 215-B: the shared master trims trailing sentence punctuation before TLD validation and
+  // redacts before capping. The former reporter-local residual-email fallback is retired, so these
+  // exits rely solely on shared/private-text-redaction.ts.
   const cases = [
     'mail alice@example.com.',
     'bob@example.com',
@@ -163,11 +163,10 @@ test('C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com a
     'cc alice@example.com., bob@example.com; ping alice@example.com!',
   ];
   for (const input of cases) {
-    const guarded = redactResidualEmails(input);
     for (const [label, out] of [
-      ['redactResidualEmails', guarded],
       ['redactSensitive', redactSensitive(input)],
       ['redactSensitive(Error)', redactSensitive(new Error(input))],
+      ['errorDetail', errorDetail(new Error(input))],
       ['cappedDetail', cappedDetail(new Error(input), 200)],
       ['formatSdkLog', formatSdkLog(new Error(input), 'SDK notice')],
     ]) {
@@ -175,12 +174,12 @@ test('C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com a
       assert.ok(!out.includes('example.com'), `${label}: email domain leaked for [${input}] -> ${out}`);
       assert.ok(out.includes('[邮箱已隐藏]'), `${label}: expected masked placeholder for [${input}] -> ${out}`);
     }
-    assert.equal(redactResidualEmails(guarded), guarded, 'redactResidualEmails is idempotent');
+    assert.equal(redactSensitive(redactSensitive(input)), redactSensitive(input), 'shared redaction is idempotent');
   }
-  assert.equal(redactResidualEmails('mail alice@example.com.'), 'mail [邮箱已隐藏].', 'sentence punctuation is preserved after the masked address');
-  assert.equal(redactResidualEmails('bob@example.com'), '[邮箱已隐藏]');
-  assert.equal(redactResidualEmails('[邮箱已隐藏]'), '[邮箱已隐藏]', 'already-masked placeholder stays idempotent');
-  assert.equal(redactResidualEmails('plain text without address'), 'plain text without address');
+  assert.equal(redactSensitive('mail alice@example.com.'), 'mail [邮箱已隐藏].', 'sentence punctuation is preserved after the masked address');
+  assert.equal(redactSensitive('bob@example.com'), '[邮箱已隐藏]');
+  assert.equal(redactSensitive('[邮箱已隐藏]'), '[邮箱已隐藏]', 'already-masked placeholder stays idempotent');
+  assert.equal(redactSensitive('plain text without address'), 'plain text without address');
   // Tight caps: the sentence-final address must be masked before capping; even when the masked
   // position falls beyond the cap, no partial local part/domain may survive.
   for (const cap of [40, 80, 120]) {
@@ -199,18 +198,20 @@ test('C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com a
   assert.equal(oldLines.length, 1);
   assert.ok(!oldLines[0].includes('alice') && !oldLines[0].includes('bob') && !oldLines[0].includes('example.com'), `createSdkLogger leaked sentence-final email: ${oldLines[0]}`);
 
-  // Shared template logger with the same residual guard daemon.ts applies in its sink.
+  // Shared template logger with the exact daemon.ts production options (maxLength 200, minLevel
+  // info, single-line sink) and no local residual-email guard.
   const templateLines = [];
   const templateLogger = createSanitizedSdkLogger({
     maxLength: 200,
     minLevel: 'info',
-    sink: (line) => { templateLines.push(redactResidualEmails(line)); },
+    sink: (line) => { templateLines.push(line); },
   });
   templateLogger.warn({ err: new Error('SMTP rejected alice@example.com.') }, 'notify bob@example.com');
   templateLogger.error('delivery to bob@example.com. failed');
   assert.equal(templateLines.length, 2);
   for (const line of templateLines) {
-    assert.ok(!line.includes('alice') && !line.includes('bob') && !line.includes('example.com'), `guarded template sink leaked sentence-final email: ${line}`);
+    assert.ok(!line.includes('alice') && !line.includes('bob') && !line.includes('example.com'), `shared template sink leaked sentence-final email: ${line}`);
     assert.ok(line.includes('[邮箱已隐藏]'));
+    assert.ok(line.length <= 200, `shared template sink stays capped: ${line.length}`);
   }
 });
