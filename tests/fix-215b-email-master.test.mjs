@@ -151,3 +151,47 @@ test('218-B reporter: shared redaction, SDK funnels and production logger keep i
     }
   }
 });
+
+// 派单 220-B 阶段二（220-M 定稿母版）：引号内含 @ 本地部、RFC 域字面量、新增已委派中文 TLD 尾词、
+// 真实 .mov TLD 与 @2x 资源乘数区分；reporter 生产等价 SDK logger 与本地漏斗只经共享母版并精确幂等。
+const EMAIL_CASES_220M = [
+  ['"alice@example.com"@example.org', '[邮箱已隐藏]'],
+  ['user@[192.168.1.1]', '[邮箱已隐藏]'],
+  ['alice@example.网站优化', '[邮箱已隐藏]优化'],
+  ['alice@example.mov', '[邮箱已隐藏]'],
+];
+const productionSdkLine220M = (expected) => `[sdk:warn] notify {"err":{"name":"Error","message":${JSON.stringify(expected)}}}`;
+
+test('220-M reporter: production SDK logger and local funnels mask quoted-at, domain-literal, new CJK TLD suffix and real .mov TLD exactly and idempotently', () => {
+  for (const [input, expected] of EMAIL_CASES_220M) {
+    assert.equal(redactSensitive(input), expected, `220-M redactSensitive exact output for ${input}`);
+    assert.equal(errorDetail(new Error(input)), `Error: ${expected}`, `220-M errorDetail exact output for ${input}`);
+    assert.equal(cappedDetail(new Error(input), 200), `Error: ${expected}`, `220-M cappedDetail exact output for ${input}`);
+    assert.equal(formatSdkLog(new Error(input), 'notify', 200), `notify Error: ${expected}`, `220-M formatSdkLog exact output for ${input}`);
+    const lines = emitProductionWarn(new Error(input), 'notify');
+    assert.deepEqual(lines, [productionSdkLine220M(expected)], `220-M production SDK logger exact single line for ${input}`);
+    assert.equal(redactSensitive(expected), expected, `220-M redactSensitive idempotent for ${input}`);
+    assert.equal(errorDetail(new Error(expected)), `Error: ${expected}`, `220-M errorDetail idempotent for ${input}`);
+    assert.equal(cappedDetail(new Error(expected), 200), `Error: ${expected}`, `220-M cappedDetail idempotent for ${input}`);
+    assert.equal(formatSdkLog(new Error(expected), 'notify', 200), `notify Error: ${expected}`, `220-M formatSdkLog idempotent for ${input}`);
+    assert.deepEqual(emitProductionWarn(new Error(expected), 'notify'), lines, `220-M production SDK logger idempotent for ${input}`);
+  }
+  assert.equal(redactSensitive('alice@example.网站优化'), '[邮箱已隐藏]优化', '220-M new delegated CJK TLD .网站 keeps trailing prose word 优化');
+  assert.ok(redactSensitive('alice@example.网站优化').endsWith('优化'), '220-M reason word after .网站 is never swallowed');
+});
+
+test('220-M reporter: clip@2x.mov resource name stays verbatim and idempotent through shared redaction, SDK funnels and production logger', () => {
+  const asset = 'clip@2x.mov';
+  assert.equal(redactSensitive(asset), asset, '220-M redactSensitive keeps clip@2x.mov verbatim');
+  assert.equal(errorDetail(new Error(asset)), 'Error: clip@2x.mov', '220-M errorDetail keeps clip@2x.mov verbatim');
+  assert.equal(cappedDetail(new Error(asset), 200), 'Error: clip@2x.mov', '220-M cappedDetail keeps clip@2x.mov verbatim');
+  assert.equal(formatSdkLog(new Error(asset), 'notify', 200), 'notify Error: clip@2x.mov', '220-M formatSdkLog keeps clip@2x.mov verbatim');
+  const lines = emitProductionWarn(new Error(asset), 'notify');
+  assert.deepEqual(lines, [productionSdkLine220M(asset)], '220-M production SDK logger keeps clip@2x.mov exactly');
+  assert.equal(redactSensitive(asset), asset, '220-M redactSensitive idempotent on clip@2x.mov');
+  assert.equal(errorDetail(new Error(asset)), 'Error: clip@2x.mov', '220-M errorDetail idempotent on clip@2x.mov');
+  assert.equal(cappedDetail(new Error(asset), 200), 'Error: clip@2x.mov', '220-M cappedDetail idempotent on clip@2x.mov');
+  assert.equal(formatSdkLog(new Error(asset), 'notify', 200), 'notify Error: clip@2x.mov', '220-M formatSdkLog idempotent on clip@2x.mov');
+  assert.deepEqual(emitProductionWarn(new Error(asset), 'notify'), lines, '220-M production SDK logger idempotent on clip@2x.mov');
+  assert.ok(!lines[0].includes('[邮箱已隐藏]'), '220-M production SDK logger does not mis-mask clip@2x.mov');
+});
