@@ -153,9 +153,9 @@ test('C-03/EMAIL2: shared createSanitizedSdkLogger masks ordinary alice@example.
 });
 
 test('C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com are masked by the shared 213-M master at every reporter exit', () => {
-  // Dispatch 215-B: the shared master trims trailing sentence punctuation before TLD validation and
-  // redacts before capping. The former reporter-local residual-email fallback is retired, so these
-  // exits rely solely on shared/private-text-redaction.ts.
+  // Dispatch 215-B: the former reporter-local residual-email fallback is retired, so these exits
+  // rely solely on shared/private-text-redaction.ts. 229-1 U1: ASCII "." is not a closed-set
+  // delimiter and is swallowed with the address span (privacy assertions unchanged below).
   const cases = [
     'mail alice@example.com.',
     'bob@example.com',
@@ -176,7 +176,7 @@ test('C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com a
     }
     assert.equal(redactSensitive(redactSensitive(input)), redactSensitive(input), 'shared redaction is idempotent');
   }
-  assert.equal(redactSensitive('mail alice@example.com.'), 'mail [邮箱已隐藏].', 'sentence punctuation is preserved after the masked address');
+  assert.equal(redactSensitive('mail alice@example.com.'), 'mail [邮箱已隐藏]', 'ASCII sentence period is swallowed with the masked address');
   assert.equal(redactSensitive('bob@example.com'), '[邮箱已隐藏]');
   assert.equal(redactSensitive('[邮箱已隐藏]'), '[邮箱已隐藏]', 'already-masked placeholder stays idempotent');
   assert.equal(redactSensitive('plain text without address'), 'plain text without address');

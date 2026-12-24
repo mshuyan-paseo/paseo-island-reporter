@@ -5,12 +5,22 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { cappedDetail, createSdkLogger, errorDetail, formatSdkLog, redactSensitive, shouldLogFailure } from '../server/log-hygiene.ts';
+import { redactPrivateText } from '../shared/private-text-redaction.ts';
 
 const { vectors } = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'path-redaction-vectors.json'), 'utf8'));
 
 test('RPT04: 全部统一脱敏向量在 redactSensitive/errorDetail/cappedDetail 字符串与 Error 入参均不残留', () => {
   for (const v of vectors) {
     if (v.mustNotContain.length === 0) continue;
+    if (v.options) {
+      // Explicit-options vectors target the shared master's opt-in modes (e.g. 229-1 U5
+      // declarative network redaction). RPT declares no network option, so its own funnels
+      // intentionally remain default-off; exercise these vectors on the shared module directly.
+      const out = redactPrivateText(v.input, v.options);
+      for (const bad of v.mustNotContain) assert.ok(!out.includes(bad), `${v.id}: leaked [${bad}] in ${out}`);
+      assert.equal(redactPrivateText(out, v.options), out, `${v.id}: explicit-options idempotence`);
+      continue;
+    }
     for (const out of [redactSensitive(v.input), redactSensitive(new Error(v.input)), errorDetail(v.input), errorDetail(new Error(v.input)), cappedDetail(v.input), cappedDetail(new Error(v.input))]) {
       for (const bad of v.mustNotContain) assert.ok(!out.includes(bad), `${v.id}: leaked [${bad}] in ${out}`);
     }

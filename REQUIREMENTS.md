@@ -1,6 +1,7 @@
 # 灵动岛状态上报 — 原始需求档案
 
 - 插件 ID：`paseo-island-reporter`
+- 229-1 接入记录（2026-12-24，派单 229-1 第一批）：经 `scripts/sync-gates.mjs --apply --repos` 精确同步新母版 `shared/private-text-redaction.ts`（SHA-256 `70c3f6ab…`）与 560 条共享向量（原 487 条 + 73 条 d229-*，SHA-256 `dcb110af…`）：U1 固定闭集分隔符保 `, ; : < > ( ) [ ] "`、中文标点与空白，ASCII `. - *` 等非分隔符及右侧紧贴无标点中文随跨度整段遮（隐私 `mustNotContain` 零减、仅按 U2 反转 32 条资源/非法字面量旧反断言）；U2 仅放行结构安全 P2 包坐标；U3/U5 由 AG/AE 后续批次接入，本仓不声明 network；cap 由母版 `maxLength` 完成，marker 计入且不切占位符/P2/键值语法（预算边界可回退使行长略短）；`redactEmails:false` 忽略、邮箱默认遮、回调不调用。已知边界（新旧两版均漏，不属本次引入、本轮不扩改）：`alice%40example.com`、全角 `＠`、`alice(comment)@example.com`、`alice@10.0.0`。 本仓同步母版/向量与共享 `server/local-daemon-connection.ts`（旧副本对齐 c779 系列当前模板）；`tests/audit-144-rpt.test.mjs` 对显式 options 向量（如 U5 network）直测共享母版，RPT 自身不声明 network；`tests/fix-215b-email-master.test.mjs`、`tests/log-hygiene.test.mjs` 更新 U1/U2 期望与绑定标题。版本保持 0.1.21，不改版本号/不发版/不重载。
 - 最后更新：`2026-12-24`（派单 224-C：经 `sync-gates --apply --repos` 仅同步本批五仓，本仓 `shared/private-text-redaction.ts`（SHA-256 `615c3dcf…`）与 475 条 `tests/fixtures/path-redaction-vectors.json`（SHA-256 `728c3557…`）对齐 224-M 正式母版，当前向量计数 475 条；邮箱脱敏默认遮蔽、仅保留三类整域名例外并支持 `emailPlaceholder` 回调，本仓仍用默认占位符 `[邮箱已隐藏]`；`tests/fix-215b-email-master.test.mjs` 追加两条 224-M 强回归并补 REQ-08 验收项 10 与两条绑定；SW 提交推送最新 dev `f6683b0` 后按既有 `tests/sw-goal-fixture.mjs --update` 刷新两份跨仓夹具来源标签 20 处；既有测试期望零变更，版本保持 0.1.21，`OVERVIEW.md` Unreleased 同步）。此前更新：`2026-12-24`（派单 220-B 阶段二：经 `sync-gates --apply` 同步 220-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `f165b1e5…`）与 444 条 `tests/fixtures/path-redaction-vectors.json`（SHA-256 `a711ddcb…`）；五类 220-M 回归先在旧副本取得红基线，同步后定向转绿并补入 REQ-08 绑定；当前状态向量计数 444 条，215/217/218 历史条目数字保持原样；新增 Unreleased/变更记录，版本保持 0.1.21）。此前更新：`2026-12-24`（派单 220-B / 阶段一：219-Z1-05 文档历史更正——按 `HEAD^` 原文把 `OVERVIEW.md` 与 `REQUIREMENTS.md` 的派单 215-B 历史条目共享向量数由 353 恢复为当时真实的 292 条，218-B/217-M 历史条目保持 353 条（派单 220-B 阶段二已同步 220-M 定稿母版，当前状态向量为 444 条）；仅文档改动，版本保持 0.1.21，证据见 `artifacts/self-check-204/fix-220b/`）。此前更新：`2026-12-24`（派单 187：R50 待确认卡片最高优先级 `waiting` 与到期自动退场，仅功能分支 `feat/r50-pending-choices-island`（基线 `origin/main` `0db7356` / `v0.1.20`），插件自身版本保持 `0.1.20`、SDK 保持 Paseo `0.22.4`；上一发版派单 179 记录保留于需求变更记录）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
@@ -165,13 +166,13 @@
   - `tests/log-hygiene.test.mjs` :: `C-03/EMAIL4: sentence-final alice@example.com. and plain bob@example.com are masked by the shared 213-M master at every reporter exit`
   - `tests/fix-215b-email-master.test.mjs` :: `215-B reporter: production SDK logger masks SMTP rejected alice@example.com. across the 0–220 prefix scan at the 200-char cap`
   - `tests/fix-215b-email-master.test.mjs` :: `215-B reporter: local log-hygiene funnels mask sentence-final addresses at tight/far caps with no local fallback`
-  - `tests/fix-215b-email-master.test.mjs` :: `215-B reporter: shared redaction keeps icon@2x.webp and left-pad@1.3.0-rc readable (no local over-masking)`
+  - `tests/fix-215b-email-master.test.mjs` :: `215-B reporter (229-1 U2): asset multipliers are masked while exact P2 left-pad@1.3.0-rc stays readable`
   - `tests/fix-215b-email-master.test.mjs` :: `218-B reporter: production SDK logger and local funnels mask hyphen-suffix, IDN, ampersand and quoted-local emails exactly`
-  - `tests/fix-215b-email-master.test.mjs` :: `218-B reporter: shared redaction, SDK funnels and production logger keep icon@2x.webp and left-pad@1.3.0-rc readable`
+  - `tests/fix-215b-email-master.test.mjs` :: `218-B reporter (229-1 U2): shared redaction, SDK funnels and logger mask asset multipliers; exact P2 stays readable`
   - `tests/fix-215b-email-master.test.mjs` :: `220-M reporter: production SDK logger and local funnels mask quoted-at, domain-literal, new CJK TLD suffix and real .mov TLD exactly and idempotently`
-  - `tests/fix-215b-email-master.test.mjs` :: `220-M reporter: clip@2x.mov resource name stays verbatim and idempotent through shared redaction, SDK funnels and production logger`
+  - `tests/fix-215b-email-master.test.mjs` :: `220-M reporter (229-1 U2): clip@2x.mov resource multiplier is masked and idempotent through shared redaction, SDK funnels and production logger`
   - `tests/fix-215b-email-master.test.mjs` :: `224-M reporter: production SDK logger and local funnels mask mixed IDN, version-prefixed real TLD and digit-suffix labels exactly and idempotently`
-  - `tests/fix-215b-email-master.test.mjs` :: `224-M reporter: asset extensions, numeric-density resources, complete versions and non-address tokens stay verbatim`
+  - `tests/fix-215b-email-master.test.mjs` :: `224-M reporter (229-1 U2): asset/non-P2 forms are masked; exact P2 versions and coordinates stay verbatim`
 
 ### REQ-09：server-id 迟现自动重读
 - 状态：`active`
