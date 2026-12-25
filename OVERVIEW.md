@@ -2,7 +2,7 @@
 
 把本机 Paseo 主会话的实时状态上报到 Home Assistant，供 iPhone 灵动岛汇总显示。插件只观察主会话；跨主机汇总、显示拼装与推送全部由 Home Assistant 侧完成。可选地，插件可经本机守护进程的主机路由代其他主机上报（relayHosts），写入被代报主机原有的传感器，供其网络出口受限时代为送达 HA。
 
-### Unreleased
+### v0.1.25（2026-12-25）
 
 - **R98 终审共享私有文本脱敏母版同步（派单 240-H-r4 组 A，2026-12-25；随 v0.1.25 正式发布）**：经 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup,paseo-island-reporter,paseo-mobile-file-open,remote-workspaces-sidebar,ctrl-click-explorer` 仅同步首批独立仓；本仓 `shared/private-text-redaction.ts` 对齐 R98 终审母版 **`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`**（`28e5cc78…`，190,312 B），`tests/fixtures/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）。该母版经 240-H2 r4 独立终审 0/0/0/0 `approved` 并完成 R90 原子晋升，隐私默认零放宽；本仓仅共享运行时模块变更（+1140/-127），无生产业务代码/测试改动。`sync-gates --check` 5/5 PASS，`npm run typecheck`、`build:check`、全量 `npm test` 292/292、五项静态门禁全绿后按选项B零绕过正式发版。
 
