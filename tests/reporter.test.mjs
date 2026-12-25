@@ -66,7 +66,7 @@ function harness(initialAgents, options = {}) {
           if (options.onListCall) return options.onListCall(listCalls);
           if (options.listFailTimes && listCalls <= options.listFailTimes) throw new Error('rpc boom');
           if (options.listFailAfter && listCalls > options.listFailAfter) throw new Error('rpc boom');
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -104,10 +104,11 @@ function harness(initialAgents, options = {}) {
   };
 }
 
-const running = (id) => ({ id, title: id, status: 'running', labels: {} });
-const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {} });
-const waiting = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'permission', labels: {} });
-const read = (id) => ({ id, title: id, status: 'idle', labels: {} });
+// R107：列表条目按真实 Paseo 0.22.4 完整快照（含必填 pendingPermissions）构造。
+const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
+const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
+const waiting = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'permission', labels: {}, pendingPermissions: [] });
+const read = (id) => ({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [] });
 
 // --- Regression: debounce / coalesce / heartbeat / gating / filtering -------------------------
 

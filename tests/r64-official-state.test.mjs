@@ -8,7 +8,7 @@ import { SessionTracker } from '../server/transitions.ts';
 import { createReporter, DEBOUNCE_MS, FALLBACK_TICK_MS, HEARTBEAT_MS } from '../server/reporter.ts';
 import { hostSlug } from '../server/slug.ts';
 
-const a = (over = {}) => ({ id: 'm', title: 'm', status: 'idle', labels: {}, ...over });
+const a = (over = {}) => ({ id: 'm', title: 'm', status: 'idle', labels: {}, pendingPermissions: [], ...over });
 const goal = (extra = {}) => ({ active: true, archivedAt: null, loop: { state: 'running' }, ...extra });
 const tick = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => setImmediate(r)); };
 
@@ -113,7 +113,7 @@ function timersFake() {
 }
 
 function daemonWithFullSnapshots() {
-  const listed = new Map(); const full = new Map(); const refreshes = []; let observer = null; let subscribeCalls = 0; let releaseCalls = 0;
+  const listed = new Map(); const refreshes = []; let observer = null; let listCalls = 0; let subscribeCalls = 0; let releaseCalls = 0;
   const daemon = {
     api: { agents: {
       list: async (opts) => {
@@ -121,15 +121,17 @@ function daemonWithFullSnapshots() {
           subscribeCalls += 1;
           return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => { releaseCalls += 1; } } };
         }
-        // 真实 0.22.3 分页条目：精简 AgentListItemPayload，故意不含 pendingPermissions/metadata。
-        return { entries: [...listed.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } };
+        listCalls += 1;
+        // R107：真实 Paseo 0.22.4 分页条目已是完整 AgentSnapshotPayload（必填 pendingPermissions）。
+        return { entries: [...listed.values()].map((agent) => ({ agent, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
       },
-      ref: (id) => ({ async refresh() { refreshes.push(id); await new Promise((r) => setImmediate(r)); return full.has(id) ? { agent: full.get(id) } : null; } }),
+      // 真实 API 始终有 ref()/refresh()；记录调用以证明全量同步不再使用它。
+      ref: (id) => ({ async refresh() { refreshes.push(id); await new Promise((r) => setImmediate(r)); return listed.has(id) ? { agent: listed.get(id), project: null } : null; } }),
     } },
     close: async () => {},
   };
   return {
-    daemon, listed, full, refreshes, get observer() { return observer; }, get subscribeCalls() { return subscribeCalls; }, get releaseCalls() { return releaseCalls; },
+    daemon, listed, refreshes, get observer() { return observer; }, get listCalls() { return listCalls; }, get subscribeCalls() { return subscribeCalls; }, get releaseCalls() { return releaseCalls; },
   };
 }
 
@@ -145,34 +147,31 @@ function reporterHarness(fake, options = {}) {
   return { reporter, timers, calls, logs, states: () => calls.filter((c) => c.url.includes('/api/states/')), setNow: (v) => { nowMs = v; } };
 }
 
-test('R64-04 完整快照：分页精简 entry 缺 pendingPermissions，经公开 ref.refresh 补齐后才判官方桶；订阅推送不轮询', async () => {
+test('R64-04 完整快照：分页条目即完整 AgentSnapshotPayload，直接采用判官方桶且零逐会话 refresh；订阅推送不轮询', async () => {
   const fake = daemonWithFullSnapshots();
-  const short = a({ id: 'm', title: '审批中', status: 'running', labels: {} });
-  fake.listed.set('m', short);
-  // 官方完整 Snapshot：running + 待审批 → needs_input；若误用精简列表项会显示 running。
-  fake.full.set('m', a({ id: 'm', title: '审批中', status: 'running', pendingPermissions: [{ id: 'perm-1', name: 'run' }], metadata: { 'session-workbench-goal': goal() } }));
+  // 真实完整列表条目：running + 待审批 → needs_input；若误当精简列表项会显示 running。
+  fake.listed.set('m', a({ id: 'm', title: '审批中', status: 'running', pendingPermissions: [{ id: 'perm-1', name: 'run' }], metadata: { 'session-workbench-goal': goal() } }));
   const h = reporterHarness(fake);
   await h.reporter.start(); await tick();
-  assert.deepEqual(fake.refreshes, ['m'], 'fullList 每个条目一次公开完整快照读取');
-  assert.equal(fake.reporter, undefined);
+  assert.deepEqual(fake.refreshes, [], 'R107：完整列表条目直接采用，零逐会话 refresh');
+  assert.equal(fake.listCalls, 1, '首次全量同步仅一次分页 list RPC');
   h.timers.fireTimeout(DEBOUNCE_MS); await tick();
   const first = h.states().at(-1);
   assert.equal(first.body.state, '1');
-  assert.equal(first.body.attributes.sessions[0].state, 'waiting', '必须采用 refresh 的 pendingPermissions，不得用精简运行态');
-  const baseCount = fake.refreshes.length;
-  // 心跳、健康订阅下的回退 tick 都不应再次刷新；完整 upsert 自身携带实时状态并立即生效。
+  assert.equal(first.body.attributes.sessions[0].state, 'waiting', '直接采用列表条目的 pendingPermissions 判待审批');
+  // 心跳、健康订阅下的回退 tick 都不应逐会话刷新，也不新增轮询；完整 upsert 自身携带实时状态并立即生效。
   h.timers.fireInterval(HEARTBEAT_MS); h.timers.fireInterval(FALLBACK_TICK_MS); await tick();
-  assert.equal(fake.refreshes.length, baseCount, '正常心跳/健康订阅无轮询式 refresh');
+  assert.deepEqual(fake.refreshes, [], '正常心跳/健康订阅无轮询式 refresh');
+  assert.equal(fake.listCalls, 1, '健康订阅期间无轮询 list RPC');
   fake.observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: a({ id: 'm', title: '审批中', status: 'running', pendingPermissions: [] }) } });
   h.timers.fireTimeout(DEBOUNCE_MS); await tick();
   assert.equal(h.states().at(-1).body.attributes.sessions[0].state, 'running', '审批解除的完整 upsert 立即更新为运行中');
   h.reporter.stop();
 });
 
-test('R64-05 订阅断开而主机仍在线：fallback 对账用完整快照自动恢复并重建订阅，不停在旧的 running', async () => {
+test('R64-05 订阅断开而主机仍在线：fallback 对账直接采用完整列表新快照自动恢复并重建订阅，不停在旧的 running', async () => {
   const fake = daemonWithFullSnapshots();
   fake.listed.set('m', a({ id: 'm', title: '长任务', status: 'running' }));
-  fake.full.set('m', a({ id: 'm', title: '长任务', status: 'running' }));
   const h = reporterHarness(fake);
   await h.reporter.start(); await tick();
   h.timers.fireTimeout(DEBOUNCE_MS); await tick();
@@ -180,15 +179,15 @@ test('R64-05 订阅断开而主机仍在线：fallback 对账用完整快照自�
   assert.equal(fake.subscribeCalls, 1);
   const oldObserver = fake.observer;
   // 主机没下线，但这条目录订阅已断开；期间官方完整状态已变成待审批。
-  fake.full.set('m', a({ id: 'm', title: '长任务', status: 'running', pendingPermissions: [{ id: 'perm-2' }] }));
-  const refreshesBefore = fake.refreshes.length;
+  fake.listed.set('m', a({ id: 'm', title: '长任务', status: 'running', pendingPermissions: [{ id: 'perm-2' }] }));
   oldObserver.error(new Error('subscription stream closed while host alive')); await tick();
   h.setNow(Date.parse('2026-12-23T00:00:50Z'));
   h.timers.fireInterval(FALLBACK_TICK_MS); await tick();
-  assert.equal(fake.refreshes.length, refreshesBefore + 1, '恢复对账重新取完整快照一次');
+  assert.equal(fake.listCalls, 2, '恢复对账重新取完整列表一次');
+  assert.deepEqual(fake.refreshes, [], 'R107：恢复对账零逐会话 refresh');
   assert.equal(fake.subscribeCalls, 2, '自动重建订阅，不依赖人工操作或进程重启');
   const recovered = h.states().at(-1);
-  assert.equal(recovered.body.attributes.sessions[0].state, 'waiting', '有待审批的完整新状态必须上岛');
+  assert.equal(recovered.body.attributes.sessions[0].state, 'waiting', '有待审批的完整列表新状态必须上岛');
   // 新订阅仍有效：审批解除经 upsert 立即恢复 running。
   fake.observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: a({ id: 'm', title: '长任务', status: 'running', pendingPermissions: [] }) } });
   h.timers.fireTimeout(DEBOUNCE_MS); await tick();
@@ -199,10 +198,10 @@ test('R64-05 订阅断开而主机仍在线：fallback 对账用完整快照自�
 test('R64-06 代报主机：远端 server_id/slug 由本机插件作为 writer 上报，远端完整快照同样经官方桶判定', async () => {
   const fake = daemonWithFullSnapshots();
   const remoteId = 'srv_RELAY_REMOTE_123';
-  fake.listed.set('m', a({ id: 'm', title: '远端审批', status: 'running' }));
-  fake.full.set('m', a({ id: 'm', title: '远端审批', status: 'running', pendingPermissions: [{ id: 'remote-perm' }] }));
+  fake.listed.set('m', a({ id: 'm', title: '远端审批', status: 'running', pendingPermissions: [{ id: 'remote-perm' }] }));
   const h = reporterHarness(fake, { serverId: remoteId, reporterServerId: 'srv_WRITER_LOCAL', hostLabel: '家-pc' });
   await h.reporter.start(); await tick();
+  assert.deepEqual(fake.refreshes, [], '代报与主流程一样直接采用完整列表条目');
   h.timers.fireTimeout(DEBOUNCE_MS); await tick();
   const body = h.states().at(-1).body;
   assert.ok(h.states().at(-1).url.endsWith(`/api/states/sensor.paseo_island_${hostSlug(remoteId)}`), '代报使用被代报主机官方 slug');

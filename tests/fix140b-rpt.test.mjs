@@ -82,7 +82,7 @@ function harness(initialAgents, options = {}) {
           listCalls += 1;
           if (options.onListCall) return options.onListCall(listCalls);
           if (options.listFailTimes && listCalls <= options.listFailTimes) throw new Error('rpc boom');
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -107,9 +107,9 @@ function harness(initialAgents, options = {}) {
   };
 }
 
-const running = (id) => ({ id, title: id, status: 'running', labels: {} });
-const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {} });
-const read = (id) => ({ id, title: id, status: 'idle', labels: {} });
+const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
+const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
+const read = (id) => ({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [] });
 
 // --- RPT-R1: blind-window alert token must flush right after the first successful fullList ------
 
@@ -293,7 +293,7 @@ function fakeDaemon(agents) {
               subscription: { subscribe() { return () => {}; }, release: async () => {} },
             };
           }
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

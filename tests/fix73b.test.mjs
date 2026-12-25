@@ -18,8 +18,8 @@ const T0 = Date.parse('2026-12-20T10:00:00Z');
 
 const goal = (over = {}) => ({ active: true, archivedAt: null, ...over });
 const withGoal = (agent, g) => ({ ...agent, metadata: { 'session-workbench-goal': g } });
-const running = (id, over = {}) => ({ id, title: id, status: 'running', labels: {}, ...over });
-const finished = (id, over = {}) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, ...over });
+const running = (id, over = {}) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [], ...over });
+const finished = (id, over = {}) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [], ...over });
 
 // --- Layer 1: semantic classification ---------------------------------------------------------
 
@@ -173,7 +173,7 @@ function harness(initialAgents) {
           if (opts && opts.subscribe) {
             return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} } };
           }
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

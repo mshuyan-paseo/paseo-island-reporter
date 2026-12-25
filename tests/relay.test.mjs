@@ -47,7 +47,7 @@ function fakeDaemon(agents) {
               subscription: { subscribe() { return () => {}; }, release: async () => {} },
             };
           }
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -55,7 +55,7 @@ function fakeDaemon(agents) {
   };
 }
 
-const running = (id) => ({ id, title: id, status: 'running', labels: {} });
+const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
 
 // --- parseRelayHosts -------------------------------------------------------------------------
 

@@ -13,7 +13,7 @@ const T0 = Date.parse('2026-12-21T10:00:00Z');
 const T_DISPATCH = '2026-12-21T10:00:05.000Z';
 const T_FINAL = '2026-12-21T10:02:00.000Z';
 
-const mainRunning = (id, over = {}) => ({ id, title: id, status: 'running', labels: {}, ...over });
+const mainRunning = (id, over = {}) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [], ...over });
 const mainFinished = (id, over = {}) => ({
   id,
   title: id,
@@ -22,6 +22,7 @@ const mainFinished = (id, over = {}) => ({
   requiresAttention: true,
   attentionReason: 'finished',
   labels: {},
+  pendingPermissions: [],
   ...over,
 });
 const mainRead = (id, over = {}) => ({
@@ -32,6 +33,7 @@ const mainRead = (id, over = {}) => ({
   requiresAttention: false,
   attentionReason: null,
   labels: {},
+  pendingPermissions: [],
   ...over,
 });
 const localChild = (id, parentId, over = {}) => ({
@@ -39,6 +41,7 @@ const localChild = (id, parentId, over = {}) => ({
   title: id,
   status: 'running',
   labels: { 'paseo.parent-agent-id': parentId, 'dsh-orchestrator.role': 'worker' },
+  pendingPermissions: [],
   ...over,
 });
 
@@ -78,7 +81,7 @@ function harness(initialAgents, serverId = 'srv_HOME') {
               subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
             };
           }
-          return { entries: initialAgents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: initialAgents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

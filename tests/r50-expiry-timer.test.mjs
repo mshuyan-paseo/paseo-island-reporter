@@ -52,7 +52,7 @@ function choicesDoc(cards, over = {}) {
 }
 const submission = (over = {}) => ({ action: 'ok', selectedIds: ['a'], messageId: 'm1', submittedAt: NOW - 1, sendFailed: false, ...over });
 const resolved = (reason) => ({ at: NOW - 1, reason });
-const agent = (id, status, over = {}) => ({ id, title: id, status, labels: {}, ...over });
+const agent = (id, status, over = {}) => ({ id, title: id, status, labels: {}, pendingPermissions: [], ...over });
 const withChoices = (a, docValue) => ({ ...a, metadata: { ...(a.metadata ?? {}), [CHOICES_KEY]: docValue } });
 
 function fakeTimers() {
@@ -143,7 +143,7 @@ function harness(initialAgents, options = {}) {
               subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
             };
           }
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -575,7 +575,7 @@ function relayHarness(agents, options = {}) {
               subscription: { subscribe() { return () => {}; }, release: async () => {} },
             };
           }
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

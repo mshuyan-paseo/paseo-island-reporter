@@ -59,7 +59,7 @@ function harness(initialAgents, options = {}) {
               subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
             };
           }
-          return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -87,8 +87,8 @@ function harness(initialAgents, options = {}) {
   };
 }
 
-const running = (id) => ({ id, title: id, status: 'running', labels: {} });
-const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {} });
+const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
+const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
 
 test('RPT02: 订阅不健康 + 告警未确认 + HA 持续失败时，多轮 45s fullList 成功不补发、不重置 3s/8s/15s 预算', async () => {
   let haOk = true;
@@ -207,7 +207,7 @@ test('RPT02: 首次全量列表失败→首次成功仍立即补发一次（保�
       if (opts?.subscribe) return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} } };
       listCalls += 1;
       if (listCalls === 1) throw new Error('first list fails');
-      return { entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
     } } },
     close: async () => {},
   };
