@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, FALLBACK_TICK_MS, SNAPSHOT_RETRY_DELAYS_MS } from '../server/reporter.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const settle = async (n = 12) => { for (let i = 0; i < n; i += 1) await tick(); };
@@ -54,12 +55,22 @@ function harness(initialAgents, options = {}) {
       agents: {
         list: async (listOpts) => {
           if (listOpts && listOpts.subscribe) {
+            const entries = agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
             return {
-              entries: [], pageInfo: { hasMore: false, nextCursor: null },
-              subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
+              entries, pageInfo, subscriptionId: 'sub_audit',
+              subscription: {
+                subscriptionId: 'sub_audit',
+                subscribe(o) {
+                  observer = o;
+                  o.snapshot({ entries, pageInfo, subscriptionId: 'sub_audit' });
+                  return () => {};
+                },
+                release: async () => {},
+              },
             };
           }
-          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: agents.map((a) => ({ agent: withFullSnapshot(a), project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -81,14 +92,14 @@ function harness(initialAgents, options = {}) {
     reporter, timers, calls, logs,
     setAgents(a) { agents = a; },
     upsert(agent) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } }); },
-    snapshot() { observer.snapshot({ entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' }); },
+    snapshot() { observer.snapshot({ entries: agents.map((a) => ({ agent: withFullSnapshot(a), project: null })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' }); },
     error() { observer.error(new Error('transport lost')); },
     states() { return calls.filter((c) => c.url.includes('/api/states/')); },
   };
 }
 
-const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
-const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
+const running = (id) => withFullSnapshot({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
+const completed = (id) => withFullSnapshot({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
 
 test('RPT02: 订阅不健康 + 告警未确认 + HA 持续失败时，多轮 45s fullList 成功不补发、不重置 3s/8s/15s 预算', async () => {
   let haOk = true;
@@ -204,10 +215,25 @@ test('RPT02: 首次全量列表失败→首次成功仍立即补发一次（保�
   const agents = [completed('a')];
   const daemon = {
     api: { agents: { list: async (opts) => {
-      if (opts?.subscribe) return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} } };
+      if (opts?.subscribe) {
+        const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+        return {
+          entries: [], pageInfo, subscriptionId: 'sub_audit_first_fail',
+          subscription: {
+            subscriptionId: 'sub_audit_first_fail',
+            subscribe(o) {
+              observer = o;
+              // 首次同步契约失败（不完整页）进入盲窗；后续 observer.snapshot 才是首次成功全量。
+              o.snapshot({ entries: null, pageInfo, subscriptionId: 'sub_audit_first_fail' });
+              return () => {};
+            },
+            release: async () => {},
+          },
+        };
+      }
       listCalls += 1;
       if (listCalls === 1) throw new Error('first list fails');
-        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: agents.map((a) => ({ agent: withFullSnapshot(a), project: null })), pageInfo: { hasMore: false, nextCursor: null } };
     } } },
     close: async () => {},
   };
@@ -227,11 +253,11 @@ test('RPT02: 首次全量列表失败→首次成功仍立即补发一次（保�
     observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: completed('a') } });
     await settle();
     assert.equal(posts.length, 0, 'blind-window alert token still gated');
-    observer.snapshot({ entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
+    observer.snapshot({ entries: agents.map((a) => ({ agent: withFullSnapshot(a), project: null })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
     await settle();
     assert.equal(posts.length, 1, 'first successful fullList flushes the pending blind-window token once');
     assert.notEqual(posts[0].body.attributes.alert_token, '');
-    observer.snapshot({ entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
+    observer.snapshot({ entries: agents.map((a) => ({ agent: withFullSnapshot(a), project: null })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
     await settle();
     assert.equal(posts.length, 1, 'later steady fullLists never re-flush the already delivered token');
   } finally {

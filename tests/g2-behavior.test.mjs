@@ -34,9 +34,14 @@ test('G2-2 subscribeDirectory single-flight: no concurrent rebuild, stop release
     if (opts && opts.subscribe) {
       subscribeCalls += 1; const n = subscribeCalls;
       if (n === 2) await gate;
-      const sub = { id: n, subscribe(o) { observer = o; return () => { sub.cleaned = true; }; }, release: async () => { sub.released = true; } };
+      const entries = []; const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null }; const subscriptionId = `sub_g2_${n}`;
+      const sub = {
+        id: n, subscriptionId,
+        subscribe(o) { observer = o; o.snapshot({ entries, pageInfo, subscriptionId }); return () => { sub.cleaned = true; }; },
+        release: async () => { sub.released = true; },
+      };
       subs.push(sub);
-      return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: sub };
+      return { entries, pageInfo, subscriptionId, subscription: sub };
     }
     return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
   } } }, close: async () => {} };
@@ -108,7 +113,11 @@ test('G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next
   let failList = true;
   const daemon = { api: { agents: { list: async (opts) => {
     if (opts && opts.subscribe) {
-      return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe: () => () => {}, release: async () => {} } };
+      const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null }; const subscriptionId = 'sub_g2_fail1';
+      return {
+        entries: null, pageInfo, subscriptionId,
+        subscription: { subscriptionId, subscribe(o) { o.snapshot({ entries: null, pageInfo, subscriptionId }); return () => {}; }, release: async () => {} },
+      };
     }
     if (failList) throw new Error('transient list boom');
     return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
@@ -136,7 +145,13 @@ test('G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next
   let fail2 = true;
   const daemon2 = { api: { agents: { list: async (opts) => {
     if (opts && opts.subscribe) {
-      return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { obs = o; return () => {}; }, release: async () => {} } };
+      const entries = fail2 ? null : [];
+      const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+      const subscriptionId = `sub_g2_${fail2 ? 'bad' : 'good'}`;
+      return {
+        entries, pageInfo, subscriptionId,
+        subscription: { subscriptionId, subscribe(o) { obs = o; o.snapshot({ entries, pageInfo, subscriptionId }); return () => {}; }, release: async () => {} },
+      };
     }
     if (fail2) throw new Error('transient list boom');
     return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };

@@ -18,6 +18,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, FALLBACK_TICK_MS } from '../server/reporter.ts';
 import { createRelayManager } from '../server/relay-manager.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const settle = async (n = 8) => { for (let i = 0; i < n; i += 1) await tick(); };
@@ -69,20 +70,38 @@ function harness(initialAgents, options = {}) {
   const fetchImpl = options.fetchImpl ?? (async () => ({ ok: true, status: 200 }));
   const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc', relayHosts: '' });
   let listCalls = 0;
+  let initialReplayFailures = options.listFailTimes ?? 0;
+  const fullEntries = () => agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
   const daemon = {
     api: {
       agents: {
         list: async (listOpts) => {
           if (listOpts && listOpts.subscribe) {
+            const entries = fullEntries();
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+            const subscriptionId = 'sub_fix140b';
             return {
-              entries: [], pageInfo: { hasMore: false, nextCursor: null },
-              subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
+              entries, pageInfo, subscriptionId,
+              subscription: {
+                subscriptionId,
+                subscribe(o) {
+                  observer = o;
+                  if (initialReplayFailures > 0) {
+                    initialReplayFailures -= 1;
+                    o.snapshot({ entries: null, pageInfo, subscriptionId });
+                  } else {
+                    o.snapshot({ entries, pageInfo, subscriptionId });
+                  }
+                  return () => {};
+                },
+                release: async () => {},
+              },
             };
           }
           listCalls += 1;
           if (options.onListCall) return options.onListCall(listCalls);
           if (options.listFailTimes && listCalls <= options.listFailTimes) throw new Error('rpc boom');
-          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: fullEntries(), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -101,15 +120,22 @@ function harness(initialAgents, options = {}) {
     reporter, settings, timers, calls, logs,
     setAgents(a) { agents = a; },
     upsert(agent) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } }); },
-    snapshot() { observer.snapshot({ entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' }); },
+    snapshot() {
+      if (initialReplayFailures > 0) {
+        initialReplayFailures -= 1;
+        observer.snapshot({ entries: null, pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
+      } else {
+        observer.snapshot({ entries: fullEntries(), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
+      }
+    },
     states() { return calls.filter((c) => c.url.includes('/api/states/')); },
     events() { return calls.filter((c) => c.url.includes('/api/events/')); },
   };
 }
 
-const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
-const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
-const read = (id) => ({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [] });
+const running = (id) => withFullSnapshot({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
+const completed = (id) => withFullSnapshot({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
+const read = (id) => withFullSnapshot({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [] });
 
 // --- RPT-R1: blind-window alert token must flush right after the first successful fullList ------
 
@@ -293,7 +319,7 @@ function fakeDaemon(agents) {
               subscription: { subscribe() { return () => {}; }, release: async () => {} },
             };
           }
-        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: agents.map((a) => ({ agent: withFullSnapshot(a), project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

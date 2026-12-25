@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { classifyState } from '../server/classify.ts';
 import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS } from '../server/reporter.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 // R64 展示回归（R64-16..20）。R107 起 fullList 直接采用真实完整列表条目，旧的逐会话 refresh
 // 降级/退避补读用例（原 r64-refresh-resilience.test.mjs R64-07..15）随实现一并退役；
 // 全量契约、列表/实时交错、重连与归档/删除覆盖见 tests/r107-full-list-snapshot.test.mjs。
 const tick = async () => { for (let i = 0; i < 24; i += 1) await new Promise((r) => setImmediate(r)); };
-const fullAgent = (id, over = {}) => ({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [], ...over });
+const fullAgent = (id, over = {}) => withFullSnapshot({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [], ...over });
 
 function timersFake() {
   const to = new Map(); const iv = new Map(); let id = 0;
@@ -33,9 +34,18 @@ function fullListDaemon() {
     api: { agents: {
       list: async (opts) => {
         if (opts?.subscribe) {
-          return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} } };
+          const entries = [...listed.values()].map((agent) => ({ agent: withFullSnapshot(agent), project: null }));
+          const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+          return {
+            entries, pageInfo, subscriptionId: 'sub_r64d',
+            subscription: {
+              subscriptionId: 'sub_r64d',
+              subscribe(o) { observer = o; o.snapshot({ entries, pageInfo, subscriptionId: 'sub_r64d' }); return () => {}; },
+              release: async () => {},
+            },
+          };
         }
-        return { entries: [...listed.values()].map((agent) => ({ agent, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: [...listed.values()].map((agent) => ({ agent: withFullSnapshot(agent), project: null })), pageInfo: { hasMore: false, nextCursor: null } };
       },
       ref: (id) => ({ async refresh() { refreshes.push(id); return listed.has(id) ? { agent: listed.get(id), project: null } : null; } }),
     } },

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as reporterMod from '../server/reporter.ts';
 import * as relayManagerMod from '../server/relay-manager.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 /**
  * R50 (dispatch 187): reporter/relay integration and expiry auto-dismiss timer.
@@ -52,7 +53,7 @@ function choicesDoc(cards, over = {}) {
 }
 const submission = (over = {}) => ({ action: 'ok', selectedIds: ['a'], messageId: 'm1', submittedAt: NOW - 1, sendFailed: false, ...over });
 const resolved = (reason) => ({ at: NOW - 1, reason });
-const agent = (id, status, over = {}) => ({ id, title: id, status, labels: {}, pendingPermissions: [], ...over });
+const agent = (id, status, over = {}) => withFullSnapshot({ id, title: id, status, labels: {}, pendingPermissions: [], ...over });
 const withChoices = (a, docValue) => ({ ...a, metadata: { ...(a.metadata ?? {}), [CHOICES_KEY]: docValue } });
 
 function fakeTimers() {
@@ -132,18 +133,24 @@ function harness(initialAgents, options = {}) {
   let fixedNow = options.nowMs ?? NOW;
   const now = options.now ?? (() => fixedNow);
   const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'company-pc', relayHosts: '' });
+  const fullEntries = () => agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
   const daemon = {
     api: {
       agents: {
         list: async (listOpts) => {
           if (listOpts && listOpts.subscribe) {
+            const entries = fullEntries();
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
             return {
-              entries: [],
-              pageInfo: { hasMore: false, nextCursor: null },
-              subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
+              entries, pageInfo, subscriptionId: 'sub_r50',
+              subscription: {
+                subscriptionId: 'sub_r50',
+                subscribe(o) { observer = o; o.snapshot({ entries, pageInfo, subscriptionId: 'sub_r50' }); return () => {}; },
+                release: async () => {},
+              },
             };
           }
-          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: fullEntries(), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -564,18 +571,24 @@ function relayHarness(agents, options = {}) {
   const logs = [];
   let nowMs = options.nowMs ?? NOW;
   const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'company-pc', relayHosts: 'srv_TARGET=cage' });
+  const fullRemoteEntries = () => agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
   const remoteDaemon = {
     api: {
       agents: {
         list: async (listOpts) => {
           if (listOpts && listOpts.subscribe) {
+            const entries = fullRemoteEntries();
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
             return {
-              entries: [],
-              pageInfo: { hasMore: false, nextCursor: null },
-              subscription: { subscribe() { return () => {}; }, release: async () => {} },
+              entries, pageInfo, subscriptionId: 'sub_r50_relay',
+              subscription: {
+                subscriptionId: 'sub_r50_relay',
+                subscribe(o) { o.snapshot({ entries, pageInfo, subscriptionId: 'sub_r50_relay' }); return () => {}; },
+                release: async () => {},
+              },
             };
           }
-          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: fullRemoteEntries(), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

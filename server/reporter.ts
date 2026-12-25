@@ -15,6 +15,7 @@ import { pendingChoicesSummary } from "./pending-choices.ts";
 
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
+const VALID_AGENT_STATUSES: readonly string[] = ["running", "initializing", "idle", "error", "closed"];
 export const DEBOUNCE_MS = 1000;
 export const HEARTBEAT_MS = 60_000;
 export const FALLBACK_TICK_MS = 45_000;
@@ -67,19 +68,32 @@ interface Config {
 }
 
 function entryAgent(entry: unknown): AgentLike | null {
-  const wrapped = (entry as { agent?: AgentLike } | null)?.agent;
-  const agent = wrapped ?? (entry as AgentLike | null);
-  return agent && typeof agent.id === "string" ? agent : null;
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const agent = (entry as { agent?: unknown }).agent;
+  if (!agent || typeof agent !== "object" || Array.isArray(agent)) return null;
+  return agent as AgentLike;
 }
 
 /**
  * R107: Paseo 0.22.4 `fetch_agents_response.entries[].agent` is a complete AgentSnapshotPayload
  * (protocol `AgentDirectoryResponseEntrySchema` -> `AgentSnapshotPayloadSchema`; server directory
- * projects every entry through `buildAgentPayload`/`buildStoredAgentPayload`). Its required
- * `pendingPermissions` array is what separates it from the legacy slim `AgentListItemPayload`.
+ * projects every entry through `buildAgentPayload`/`buildStoredAgentPayload`). r2 hardening:
+ * entries must be wrapped as `{ agent }`, and the core required fields must be complete and
+ * well-typed (non-empty id, status in the protocol enum, non-empty updatedAt, pendingPermissions
+ * array); `metadata` stays optional per protocol.
  */
 function isCompleteSnapshot(agent: AgentLike): boolean {
-  return Array.isArray(agent.pendingPermissions);
+  if (!agent || typeof agent !== "object" || Array.isArray(agent)) return false;
+  const candidate = agent as unknown as Record<string, unknown>;
+  return (
+    typeof candidate.id === "string" &&
+    candidate.id.length > 0 &&
+    typeof candidate.status === "string" &&
+    VALID_AGENT_STATUSES.includes(candidate.status) &&
+    typeof candidate.updatedAt === "string" &&
+    candidate.updatedAt.length > 0 &&
+    Array.isArray(candidate.pendingPermissions)
+  );
 }
 
 export function createReporter(deps: ReporterDeps) {
@@ -388,46 +402,76 @@ export function createReporter(deps: ReporterDeps) {
     if (canReport()) warnedDisabled = false;
   }
 
-  async function fullList(): Promise<void> {
+  type ListedPageResult = {
+    entries?: unknown;
+    pageInfo?: { hasMore?: unknown; nextCursor?: unknown } | null;
+  } | null | undefined;
+
+  /**
+   * R107-r2 unified full sync: consumes a complete first page (a plain agents.list page or the
+   * complete first snapshot carried by the owned directory subscription), follows cursor pages
+   * while pageInfo.hasMore is truthy, validates every entry BEFORE committing, and replays the
+   * realtime deltas received during the window. Any contract/pagination violation throws inside
+   * the existing catch: old `agents` snapshot is preserved and reporting/heartbeat keep running.
+   */
+  async function runFullSync(firstPageSource: ListedPageResult | (() => Promise<ListedPageResult>)): Promise<void> {
     if (!daemon || stopped) return;
+    const activeDaemon = daemon;
     const generation = ++listGeneration;
     const deltas = new Map<string, { kind: "upsert"; agent: AgentLike } | { kind: "remove" }>();
     listWindow = deltas;
     try {
       const collected = new Map<string, AgentLike>();
-      const seen = new Set<string>();
-      let cursor: string | undefined;
-      for (let page = 0; page < MAX_PAGES; page += 1) {
+      const seenCursors = new Set<string>();
+      let pageResult: ListedPageResult = typeof firstPageSource === "function"
+        ? await (firstPageSource as () => Promise<ListedPageResult>)()
+        : firstPageSource;
+      let pageCount = 0;
+      for (;;) {
         if (stopped || generation !== listGeneration) return;
-        if (cursor !== undefined) seen.add(cursor);
-        const result = await daemon.api.agents.list({
-          page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
-          filter: { includeBackground: true },
-        });
-        for (const entry of result.entries) {
+        pageCount += 1;
+        if (!pageResult || typeof pageResult !== "object" || !Array.isArray(pageResult.entries)) {
+          throw new Error("Full-list contract violation: page is missing an entries array");
+        }
+        for (const entry of pageResult.entries) {
           const agent = entryAgent(entry);
-          if (!agent) throw new Error("Full-list contract violation: entry does not contain an agent snapshot");
+          if (!agent) {
+            throw new Error("Full-list contract violation: entry must be wrapped as { agent } containing a snapshot object");
+          }
+          if (!isCompleteSnapshot(agent)) {
+            const rawId = (agent as unknown as { id?: unknown }).id;
+            const label = typeof rawId === "string" && rawId.length > 0 ? rawId : "<invalid>";
+            throw new Error(
+              `Full-list contract violation: session ${label} incomplete AgentSnapshotPayload (need id, status enum, updatedAt, pendingPermissions)`,
+            );
+          }
           collected.set(agent.id, agent);
         }
-        const next = result.pageInfo.nextCursor;
-        if (!result.pageInfo.hasMore || !next || seen.has(next)) break;
-        cursor = next;
+        const pageInfo = pageResult.pageInfo;
+        if (!pageInfo?.hasMore) break;
+        if (pageCount >= MAX_PAGES) {
+          throw new Error(`Full-list pagination contract violation: reached MAX_PAGES (${MAX_PAGES}) while hasMore remained true`);
+        }
+        const next = pageInfo.nextCursor;
+        if (typeof next !== "string" || next.length === 0 || seenCursors.has(next)) {
+          throw new Error("Full-list pagination contract violation: hasMore=true requires a fresh non-empty nextCursor");
+        }
+        seenCursors.add(next);
+        if (stopped || generation !== listGeneration) return;
+        pageResult = await activeDaemon.api.agents.list({
+          page: { limit: PAGE_LIMIT, cursor: next },
+          filter: { includeBackground: true },
+        });
       }
       if (stopped || generation !== listGeneration) return;
-      // R107（240-N）：真实 Paseo 0.22.4 的分页条目已是完整 AgentSnapshotPayload，直接采用，
+      // R107（240-N/r2）：真实 Paseo 0.22.4 的分页条目已是完整 AgentSnapshotPayload，直接采用，
       // 不再逐会话调用 PaseoAgentHandle.refresh()（消除 N+1 RPC，也不存在“刷新瞬时失败降级”）。
-      // 契约不符（如旧精简 AgentListItemPayload 缺必填 pendingPermissions）时在提交前显式抛错，
-      // 由下方既有 catch 记录 Full list failed：不覆盖最近一次正确快照、不误报、不阻断后续重连/
-      // 回退对账/心跳与订阅。归档/closed 条目同样是完整快照，直接落库后由主会话过滤排除。
-      for (const [id, listed] of collected) {
-        if (!isCompleteSnapshot(listed)) {
-          throw new Error(`Full-list contract violation: session ${id} entry is not a complete AgentSnapshotPayload (pendingPermissions array missing)`);
-        }
-      }
+      // 所有页全部校验通过后才原子替换 agents；归档会话按真实协议不出现在默认列表中（列表缺省
+      // 即在全量替换时清除），closed 且未归档条目同样是完整快照，落库后由主会话过滤排除。
       agents.clear();
       for (const [id, agent] of collected) agents.set(id, agent);
-      // G2-RPT-02: replay the deltas that arrived during this fullList's pagination window, in
-      // arrival order, so the (possibly stale) pages never overwrite a newer subscription update.
+      // G2-RPT-02: replay the deltas that arrived during this sync's window, in arrival order, so
+      // older list pages/snapshots never overwrite a newer realtime upsert or resurrect a removed one.
       for (const [id, delta] of deltas) {
         if (delta.kind === "upsert") agents.set(id, delta.agent);
         else agents.delete(id);
@@ -451,7 +495,7 @@ export function createReporter(deps: ReporterDeps) {
       // recompute() has already rolled the token back for viewed/recovered alerts (no back-send).
       if (closedFirstListBlindWindow && activeAlertToken !== confirmedAlertToken && !snapshotInFlight) flushImmediately();
     } catch (err) {
-      // A transient RPC error must not become an uncaught rejection or block the heartbeat /
+      // A transient RPC/contract error must not become an uncaught rejection or block the heartbeat /
       // subscription rebuild; redacted + capped + throttled (G2-8). A superseded or stopped run
       // stays silent (G2-RPT-02).
       if (stopped || generation !== listGeneration) return;
@@ -460,6 +504,16 @@ export function createReporter(deps: ReporterDeps) {
     } finally {
       if (listWindow === deltas) listWindow = null;
     }
+  }
+
+  /** Plain (non-subscription) full sync: fallback tick/recovery path, one paginated round. */
+  async function fullList(): Promise<void> {
+    if (!daemon || stopped) return;
+    const activeDaemon = daemon;
+    await runFullSync(() => activeDaemon.api.agents.list({
+      page: { limit: PAGE_LIMIT },
+      filter: { includeBackground: true },
+    }));
   }
 
   function applyUpdate(message: { type?: string; payload?: unknown }): void {
@@ -491,7 +545,11 @@ export function createReporter(deps: ReporterDeps) {
     if (subscribing) { resubPending = true; return; }
     subscribing = true;
     try {
-      const result = await daemon.api.agents.list({ subscribe: {}, filter: { includeBackground: true } });
+      const result = await daemon.api.agents.list({
+        subscribe: {},
+        page: { limit: PAGE_LIMIT },
+        filter: { includeBackground: true },
+      });
       if (stopped) {
         void result.subscription?.release().catch(() => {});
         return;
@@ -508,35 +566,54 @@ export function createReporter(deps: ReporterDeps) {
         return;
       }
       subscription = result.subscription;
-      observerCleanup = result.subscription.subscribe({
-        snapshot: () => {
-          subHealthy = true;
-          resubDelay = 5000;
-          resetSubErrorStreak(); // G2-RPT-01: healthy snapshot data resets the runtime-error streak
-          // G1-RPT-01: do NOT flip firstListSucceeded here — this callback discards the payload
-          // and only triggers an async fullList(); only fullList() may open the gate after real
-          // entries land in `agents`.
-          void fullList();
-        },
-        update: (message) => applyUpdate(message as { type?: string; payload?: unknown }),
-        error: () => {
-          subHealthy = false;
-          observerCleanup?.();
-          observerCleanup = null;
-          const lost = subscription;
-          subscription = null;
-          void lost?.release().catch(() => {});
-          nextResubAt = now() + resubDelay;
-          resubDelay = Math.min(resubDelay * 2, 30_000);
-          // G2-RPT-01 (dispatch 134-A): throttle the runtime error log exactly like establishment
-          // failures (first + every 10th); only healthy snapshot/update data resets the streak
-          // (mere re-establishment does NOT — that would double the log volume under real flapping).
-          subErrorFailures += 1;
-          if (shouldLogFailure(subErrorFailures)) {
-            log(`Directory subscription failed (x${subErrorFailures}); falling back to periodic list`);
-          }
-        },
-      });
+      // R107-r2: real OwnedSubscription.subscribe(observer) synchronously replays the complete
+      // initial snapshot (and again after a silent transport reconnect). Consume that snapshot
+      // directly through the same validated, delta-replaying full sync; never run an extra plain
+      // fullList() before subscribing. Only later snapshot replays (reconnect) or an unhealthy
+      // fallback tick trigger another full sync.
+      const initial: { task: Promise<void> | null } = { task: null };
+      let capturingInitialReplay = true;
+      try {
+        observerCleanup = result.subscription.subscribe({
+          snapshot: (snapshot) => {
+            subHealthy = true;
+            resubDelay = 5000;
+            resetSubErrorStreak(); // G2-RPT-01: healthy snapshot data resets the runtime-error streak
+            // G1-RPT-01: only a successful paginated runFullSync() may open firstListSucceeded after
+            // real entries land in `agents`.
+            const task = runFullSync(snapshot as ListedPageResult);
+            if (capturingInitialReplay && initial.task === null) initial.task = task;
+          },
+          update: (message) => applyUpdate(message as { type?: string; payload?: unknown }),
+          error: () => {
+            subHealthy = false;
+            observerCleanup?.();
+            observerCleanup = null;
+            const lost = subscription;
+            subscription = null;
+            void lost?.release().catch(() => {});
+            nextResubAt = now() + resubDelay;
+            resubDelay = Math.min(resubDelay * 2, 30_000);
+            // G2-RPT-01 (dispatch 134-A): throttle the runtime error log exactly like establishment
+            // failures (first + every 10th); only healthy snapshot/update data resets the streak
+            // (mere re-establishment does NOT — that would double the log volume under real flapping).
+            subErrorFailures += 1;
+            if (shouldLogFailure(subErrorFailures)) {
+              log(`Directory subscription failed (x${subErrorFailures}); falling back to periodic list`);
+            }
+          },
+        });
+      } catch (err) {
+        const lost = subscription;
+        subscription = null;
+        observerCleanup = null;
+        void lost?.release().catch(() => {});
+        throw err;
+      } finally {
+        capturingInitialReplay = false;
+      }
+      if (initial.task) await initial.task;
+      else await runFullSync(result as ListedPageResult);
       subHealthy = true;
       subEstablishFailures = 0;
       // G2-RPT-01 rework (134-A): do NOT reset the runtime-error streak here. A successful
@@ -628,8 +705,11 @@ export function createReporter(deps: ReporterDeps) {
       return;
     }
     connectAttempt = 0;
-    await fullList();
+    // R107-r2: 建立目录订阅即消费其同步回放的完整首快照（含分页续翻与校验提交），不再先重复跑
+    // 一轮 fullList()；仅当宿主不提供订阅/建立失败时用普通分页全量兜底。
     await subscribeDirectory();
+    if (stopped) return;
+    if (!subscription) await fullList();
     if (!stopped && heartbeatTimer === null) {
       heartbeatTimer = timers.setInterval(() => void postSnapshot(), HEARTBEAT_MS);
     }
@@ -641,8 +721,17 @@ export function createReporter(deps: ReporterDeps) {
           if (stopped) return;
           if (!hadServerId && serverId && canReport()) scheduleSnapshot();
           if (subHealthy) return;
+          if (!subscription && now() >= nextResubAt) {
+            // 退避到点：重建订阅由首快照完成本轮全量对账；只有重建失败（无订阅）才补普通全量。
+            void (async () => {
+              if (stopped) return;
+              await subscribeDirectory();
+              if (stopped) return;
+              if (!subscription) await fullList();
+            })();
+            return;
+          }
           void fullList();
-          if (now() >= nextResubAt) void subscribeDirectory();
         });
       }, FALLBACK_TICK_MS);
     }

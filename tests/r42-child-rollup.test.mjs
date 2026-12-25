@@ -7,6 +7,7 @@ import * as filterMod from '../server/filter.ts';
 import { classifyState } from '../server/classify.ts';
 import { SessionTracker } from '../server/transitions.ts';
 import { createReporter, HEARTBEAT_MS } from '../server/reporter.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const T0 = Date.parse('2026-12-21T10:00:00Z');
@@ -70,18 +71,24 @@ function harness(initialAgents, serverId = 'srv_HOME') {
     values: { enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'home-pc', relayHosts: '' },
   };
   const settings = { read: async () => current, subscribe: () => () => {} };
+  const fullEntries = () => initialAgents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
   const daemon = {
     api: {
       agents: {
         list: async (opts) => {
           if (opts && opts.subscribe) {
+            const entries = fullEntries();
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
             return {
-              entries: [],
-              pageInfo: { hasMore: false, nextCursor: null },
-              subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
+              entries, pageInfo, subscriptionId: 'sub_r42',
+              subscription: {
+                subscriptionId: 'sub_r42',
+                subscribe(o) { observer = o; o.snapshot({ entries, pageInfo, subscriptionId: 'sub_r42' }); return () => {}; },
+                release: async () => {},
+              },
             };
           }
-          return { entries: initialAgents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+          return { entries: fullEntries(), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

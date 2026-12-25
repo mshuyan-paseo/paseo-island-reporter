@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReporter, DEBOUNCE_MS, FALLBACK_TICK_MS, HEARTBEAT_MS } from '../server/reporter.ts';
+import { fullSnapshot as complete } from './helpers/full-snapshot.mjs';
 
 // R107（240-N）: Paseo 0.22.4 的 fetch_agents_response.entries 条目是完整
 // AgentSnapshotPayload（必填 pendingPermissions 等），fullList 直接采用，绝不再逐会话 refresh。
@@ -13,35 +14,6 @@ const T2 = '2026-12-25T08:00:20.000Z';
 const T3 = '2026-12-25T08:00:30.000Z';
 const NOW0 = Date.parse('2026-12-25T08:00:00Z');
 
-// 与 app.asar 内 @getpaseo/protocol 0.22.4 AgentSnapshotPayloadSchema 对齐的完整条目。
-const complete = (id, over = {}) => ({
-  id,
-  title: id,
-  provider: 'dsh',
-  cwd: 'C:/workspace/demo',
-  model: null,
-  status: 'idle',
-  labels: {},
-  createdAt: T0,
-  updatedAt: T0,
-  lastUserMessageAt: null,
-  capabilities: {
-    supportsStreaming: true,
-    supportsSessionPersistence: true,
-    supportsDynamicModes: false,
-    supportsMcpServers: true,
-    supportsReasoningStream: false,
-    supportsToolInvocations: true,
-    supportsRewindConversation: false,
-    supportsRewindFiles: false,
-    supportsRewindBoth: false,
-  },
-  currentModeId: null,
-  availableModes: [],
-  pendingPermissions: [],
-  persistence: null,
-  ...over,
-});
 // 旧 AgentListItemPayload 形态：只保留精简字段，故意没有 pendingPermissions/metadata。
 const slim = (id, over = {}) => ({ id, title: id, status: 'running', labels: {}, updatedAt: T0, ...over });
 const goal = (extra = {}) => ({ active: true, archivedAt: null, loop: { state: 'running' }, ...extra });
@@ -73,14 +45,14 @@ function fakeDaemon(options = {}) {
   const f = {
     listAgents: [], entriesBuilder: null, listImpl: null, refreshImpl: null,
     listCalls: 0, listRequests: [], refCalls: [], subscribeCalls: 0, releaseCalls: 0,
-    observer: null, deferred: [], deferNext: false, closed: 0,
+    observer: null, deferred: [], deferNext: false, closed: 0, subscribeSeq: 0,
     response() {
       const entries = f.entriesBuilder ? f.entriesBuilder(f) : f.listAgents.map((agent) => ({ agent, project: null }));
       return { entries, pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
     },
     update(agent) { f.observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } }); },
     remove(agentId) { f.observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId } }); },
-    snapshot() { f.observer.snapshot({ ...f.response(), subscriptionId: 'sub_r107' }); },
+    snapshot(payload) { f.observer.snapshot({ ...(payload ?? f.response()), subscriptionId: `sub_r107_${f.subscribeSeq}` }); },
     resolveDeferred(index = 0, value) {
       const pending = f.deferred[index];
       assert.ok(pending, `deferred list #${index} exists`);
@@ -92,10 +64,17 @@ function fakeDaemon(options = {}) {
       list: async (opts) => {
         if (opts?.subscribe) {
           f.subscribeCalls += 1;
-          return {
-            entries: [], pageInfo: { hasMore: false, nextCursor: null },
-            subscription: { subscribe(o) { f.observer = o; return () => {}; }, release: async () => { f.releaseCalls += 1; } },
+          // R107-r2：对齐真实 @getpaseo/client@0.22.4 OwnedSubscriptions：返回首快照并在
+          // subscribe(observer) 时同步回放同一完整快照。
+          const result = f.response();
+          const id = `sub_r107_${++f.subscribeSeq}`;
+          let released = false;
+          const subscription = {
+            subscriptionId: id,
+            subscribe(o) { f.observer = o; o.snapshot({ ...result, subscriptionId: id }); return () => {}; },
+            async release() { if (released) return; released = true; f.releaseCalls += 1; },
           };
+          return { ...result, subscriptionId: id, subscription };
         }
         f.listCalls += 1;
         f.listRequests.push(opts);
@@ -140,7 +119,7 @@ function reporterHarness(fake, options = {}) {
 }
 const sessionStates = (body) => Object.fromEntries(body.attributes.sessions.map((s) => [s.id, s.state]));
 
-test('R107-01 全量同步请求次数不随会话数增长：1/20/200 个完整条目均仅 1 次 list RPC、0 次逐会话 refresh', async () => {
+test('R107-01 全量同步请求次数不随会话数增长：1/20/200 个完整条目均仅 1 次目录首快照 RPC、0 次逐会话 refresh', async () => {
   const observed = [];
   for (const n of [1, 20, 200]) {
     const fake = fakeDaemon();
@@ -148,7 +127,8 @@ test('R107-01 全量同步请求次数不随会话数增长：1/20/200 个完整
     const h = reporterHarness(fake);
     await h.reporter.start();
     await tick();
-    observed.push({ sessions: n, listCalls: fake.listCalls, refreshCalls: fake.refCalls.length, totalSyncRequests: fake.listCalls + fake.refCalls.length });
+    const directoryRequests = fake.subscribeCalls + fake.listCalls;
+    observed.push({ sessions: n, directoryRequests, refreshCalls: fake.refCalls.length, totalSyncRequests: directoryRequests + fake.refCalls.length });
     h.timers.fireTimeout(DEBOUNCE_MS);
     await tick();
     assert.equal(h.states().at(-1)?.body.state, String(n), `${n} 个会话全部计入`);
@@ -157,7 +137,7 @@ test('R107-01 全量同步请求次数不随会话数增长：1/20/200 个完整
   }
   assert.deepEqual(
     observed,
-    [1, 20, 200].map((n) => ({ sessions: n, listCalls: 1, refreshCalls: 0, totalSyncRequests: 1 })),
+    [1, 20, 200].map((n) => ({ sessions: n, directoryRequests: 1, refreshCalls: 0, totalSyncRequests: 1 })),
     '全量同步 RPC 数与会话数无关（旧实现会按会话数发起逐会话 refresh）',
   );
 });
@@ -203,16 +183,20 @@ test('R107-03 列表与实时更新交错：在途较旧列表不得覆盖刚收
   h.timers.fireTimeout(DEBOUNCE_MS);
   await tick();
   assert.equal(h.states().at(-1).body.attributes.sessions[0].state, 'running');
-  // 列表请求已发出并捕获较旧 running 快照，但响应尚未到达。
+  // 订阅回放的首快照含下一页游标：首页已同步处理，后续游标页请求在途且捕获较旧 running 快照。
+  const staleFirst = {
+    entries: [{ agent: complete('m', { title: 'm', status: 'running', updatedAt: T1 }), project: null }],
+    pageInfo: { hasMore: true, nextCursor: 'cursor-interleave', prevCursor: null },
+  };
   fake.deferNext = true;
-  fake.snapshot();
+  fake.snapshot(staleFirst);
   await tick(8);
-  assert.equal(fake.deferred.length, 1, '列表请求在途');
+  assert.equal(fake.deferred.length, 1, '分页续翻请求在途');
   // 在途期间订阅推送较新的待审批完整 upsert：应立即上报 waiting。
   fake.update(complete('m', { title: 'm', status: 'running', pendingPermissions: [{ id: 'perm-new' }], updatedAt: T2 }));
   await tick(12);
   assert.equal(h.states().at(-1).body.attributes.sessions[0].state, 'waiting', '实时更新先到达并上报');
-  // 较旧的列表响应随后落地：必须被实时增量覆盖，不能回退成 running。
+  // 较旧的后续页随后落地：必须被实时增量覆盖，不能回退成 running。
   fake.resolveDeferred();
   await tick();
   assert.deepEqual(fake.refCalls, [], '列表与更新交错期间同样零 refresh');
@@ -235,8 +219,15 @@ test('R107-04 列表与实时删除交错：在途列表中的已删除会话不
   h.timers.fireTimeout(DEBOUNCE_MS);
   await tick();
   assert.equal(h.states().at(-1).body.state, '2');
+  const staleFirst = {
+    entries: [
+      { agent: complete('a', { title: 'a', status: 'running', updatedAt: T1 }), project: null },
+      { agent: complete('b', { title: 'b', status: 'running', updatedAt: T1 }), project: null },
+    ],
+    pageInfo: { hasMore: true, nextCursor: 'cursor-remove', prevCursor: null },
+  };
   fake.deferNext = true;
-  fake.snapshot();
+  fake.snapshot(staleFirst);
   await tick(8);
   assert.equal(fake.deferred.length, 1);
   // 实时 remove(a) 先到：当前快照立即只剩 b。
@@ -260,7 +251,6 @@ test('R107-05 已归档/已关闭/已删除会话：完整列表直接对账，�
   const fake = fakeDaemon();
   fake.listAgents = [
     complete('live', { title: 'live', status: 'running', updatedAt: T1 }),
-    complete('archived', { title: 'archived', status: 'running', archivedAt: T1, updatedAt: T1 }),
     complete('closed', { title: 'closed', status: 'closed', updatedAt: T1 }),
   ];
   const h = reporterHarness(fake);
@@ -270,14 +260,15 @@ test('R107-05 已归档/已关闭/已删除会话：完整列表直接对账，�
   await tick();
   assert.deepEqual(fake.refCalls, [], '归档/closed 也不需要逐会话读取');
   assert.equal(h.states().at(-1).body.state, '1');
-  assert.deepEqual(sessionStates(h.states().at(-1).body), { live: 'running' }, '归档与 closed 不计入');
-  // 主机后续全量列表：live 已归档、archived/closed 不再返回；另有一个活跃会话被删除（列表中消失）。
+  assert.deepEqual(sessionStates(h.states().at(-1).body), { live: 'running' }, 'closed 条目返回但不计入');
+  // 真实 0.22.4 agents.list 未传 includeArchived：live 归档后直接从列表消失（归档条目不会返回），
+  // closed 也不再返回；列表缺省即在全量替换时清除旧快照。
   fake.listAgents = [];
   fake.snapshot();
   await tick();
   h.timers.fireTimeout(DEBOUNCE_MS);
   await tick();
-  assert.equal(h.states().at(-1).body.state, '0', '归档/删除后旧快照被清除');
+  assert.equal(h.states().at(-1).body.state, '0', '归档/删除条目从列表消失后旧快照被清除');
   assert.deepEqual(h.states().at(-1).body.attributes.sessions, []);
   assert.deepEqual(fake.refCalls, []);
   // 再验证混有活跃与稍后消失的会话：列表缺省即删除，只保留仍存在的会话。
@@ -375,7 +366,7 @@ test('R107-08 重连/订阅重建后的全量对账：直接采用完整列表�
   assert.deepEqual(sessionStates(h.states().at(-1).body), { m: 'running', n: 'running' });
   const oldObserver = fake.observer;
   assert.equal(fake.subscribeCalls, 1);
-  assert.equal(fake.listCalls, 1);
+  assert.equal(fake.listCalls, 0, '启动仅消费订阅首快照，无额外非订阅全量');
   // 目录订阅断开；期间主机仍在线，完整状态已变化：m 待审批，n 已完成未读。
   fake.listAgents = [
     complete('m', { title: 'm', status: 'running', pendingPermissions: [{ id: 'perm-reconnect' }], updatedAt: T2 }),
@@ -384,14 +375,22 @@ test('R107-08 重连/订阅重建后的全量对账：直接采用完整列表�
   oldObserver.error(new Error('subscription stream closed while host alive'));
   await tick();
   assert.equal(fake.releaseCalls, 1, '断开的旧订阅被释放');
+  // 退避 +1000ms（<5s 重订阅退避）：回退 tick 走一次普通分页全量对账恢复状态，但暂不重建订阅。
+  h.setNow(NOW0 + 1000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick(80);
+  assert.equal(fake.listCalls, 1, '退避前回退 tick 仅新增一次普通完整列表 RPC');
+  assert.equal(fake.subscribeCalls, 1, '重订阅退避未到不提前重建');
+  assert.equal(fake.refCalls.length, 0, '重连对账同样零逐会话 refresh');
+  assert.deepEqual(sessionStates(h.states().at(-1).body), { m: 'waiting', n: 'completed' }, '退避前回退对账立即恢复完整新状态');
+  // 到重订阅退避时刻：重建订阅直接消费同步回放的完整首快照，不再叠加普通全量请求。
   h.setNow(NOW0 + 6000);
   h.timers.fireInterval(FALLBACK_TICK_MS);
   await tick(80);
-  assert.equal(fake.listCalls, 2, '重连对账仅新增一次完整列表 RPC');
-  assert.equal(fake.refCalls.length, 0, '重连对账同样零逐会话 refresh');
   assert.equal(fake.subscribeCalls, 2, '到退避时刻自动重建目录订阅');
+  assert.equal(fake.listCalls, 1, '重建订阅仅消费其首快照，不再多发普通全量');
   assert.notEqual(fake.observer, oldObserver);
-  assert.deepEqual(sessionStates(h.states().at(-1).body), { m: 'waiting', n: 'completed' }, '重连后立即恢复完整新状态');
+  assert.deepEqual(sessionStates(h.states().at(-1).body), { m: 'waiting', n: 'completed' }, '重建后的完整快照与回退对账一致');
   // 新订阅仍有效：审批解除经完整 upsert 立即更新。
   fake.update(complete('m', { title: 'm', status: 'running', pendingPermissions: [], updatedAt: T3 }));
   await tick();

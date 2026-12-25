@@ -12,14 +12,15 @@ import test from 'node:test';
 import { classifyState, readActiveUnstalledGoal } from '../server/classify.ts';
 import { SessionTracker } from '../server/transitions.ts';
 import { createReporter, HEARTBEAT_MS } from '../server/reporter.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const T0 = Date.parse('2026-12-20T10:00:00Z');
 
 const goal = (over = {}) => ({ active: true, archivedAt: null, ...over });
 const withGoal = (agent, g) => ({ ...agent, metadata: { 'session-workbench-goal': g } });
-const running = (id, over = {}) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [], ...over });
-const finished = (id, over = {}) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [], ...over });
+const running = (id, over = {}) => withFullSnapshot({ id, title: id, status: 'running', labels: {}, pendingPermissions: [], ...over });
+const finished = (id, over = {}) => withFullSnapshot({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [], ...over });
 
 // --- Layer 1: semantic classification ---------------------------------------------------------
 
@@ -171,9 +172,18 @@ function harness(initialAgents) {
       agents: {
         list: async (opts) => {
           if (opts && opts.subscribe) {
-            return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} } };
+            const entries = agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+            return {
+              entries, pageInfo, subscriptionId: 'sub_fix73b',
+              subscription: {
+                subscriptionId: 'sub_fix73b',
+                subscribe(o) { observer = o; o.snapshot({ entries, pageInfo, subscriptionId: 'sub_fix73b' }); return () => {}; },
+                release: async () => {},
+              },
+            };
           }
-        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: agents.map((a) => ({ agent: withFullSnapshot(a), project: null })), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },

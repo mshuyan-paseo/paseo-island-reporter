@@ -7,8 +7,9 @@ import {
 import { SessionTracker } from '../server/transitions.ts';
 import { createReporter, DEBOUNCE_MS, FALLBACK_TICK_MS, HEARTBEAT_MS } from '../server/reporter.ts';
 import { hostSlug } from '../server/slug.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
-const a = (over = {}) => ({ id: 'm', title: 'm', status: 'idle', labels: {}, pendingPermissions: [], ...over });
+const a = (over = {}) => withFullSnapshot({ id: 'm', title: 'm', status: 'idle', labels: {}, pendingPermissions: [], ...over });
 const goal = (extra = {}) => ({ active: true, archivedAt: null, loop: { state: 'running' }, ...extra });
 const tick = async () => { for (let i = 0; i < 8; i += 1) await new Promise((r) => setImmediate(r)); };
 
@@ -119,11 +120,21 @@ function daemonWithFullSnapshots() {
       list: async (opts) => {
         if (opts?.subscribe) {
           subscribeCalls += 1;
-          return { entries: [], pageInfo: { hasMore: false, nextCursor: null }, subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => { releaseCalls += 1; } } };
+          const entries = [...listed.values()].map((agent) => ({ agent: withFullSnapshot(agent), project: null }));
+          const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+          const subscriptionId = `sub_r64_${subscribeCalls}`;
+          return {
+            entries, pageInfo, subscriptionId,
+            subscription: {
+              subscriptionId,
+              subscribe(o) { observer = o; o.snapshot({ entries, pageInfo, subscriptionId }); return () => {}; },
+              release: async () => { releaseCalls += 1; },
+            },
+          };
         }
         listCalls += 1;
         // R107：真实 Paseo 0.22.4 分页条目已是完整 AgentSnapshotPayload（必填 pendingPermissions）。
-        return { entries: [...listed.values()].map((agent) => ({ agent, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: [...listed.values()].map((agent) => ({ agent: withFullSnapshot(agent), project: null })), pageInfo: { hasMore: false, nextCursor: null } };
       },
       // 真实 API 始终有 ref()/refresh()；记录调用以证明全量同步不再使用它。
       ref: (id) => ({ async refresh() { refreshes.push(id); await new Promise((r) => setImmediate(r)); return listed.has(id) ? { agent: listed.get(id), project: null } : null; } }),
@@ -154,7 +165,8 @@ test('R64-04 完整快照：分页条目即完整 AgentSnapshotPayload，直接�
   const h = reporterHarness(fake);
   await h.reporter.start(); await tick();
   assert.deepEqual(fake.refreshes, [], 'R107：完整列表条目直接采用，零逐会话 refresh');
-  assert.equal(fake.listCalls, 1, '首次全量同步仅一次分页 list RPC');
+  assert.equal(fake.subscribeCalls, 1, '首次全量同步由订阅首快照一次完成');
+  assert.equal(fake.listCalls, 0, '不在订阅前重复普通分页全量');
   h.timers.fireTimeout(DEBOUNCE_MS); await tick();
   const first = h.states().at(-1);
   assert.equal(first.body.state, '1');
@@ -162,7 +174,8 @@ test('R64-04 完整快照：分页条目即完整 AgentSnapshotPayload，直接�
   // 心跳、健康订阅下的回退 tick 都不应逐会话刷新，也不新增轮询；完整 upsert 自身携带实时状态并立即生效。
   h.timers.fireInterval(HEARTBEAT_MS); h.timers.fireInterval(FALLBACK_TICK_MS); await tick();
   assert.deepEqual(fake.refreshes, [], '正常心跳/健康订阅无轮询式 refresh');
-  assert.equal(fake.listCalls, 1, '健康订阅期间无轮询 list RPC');
+  assert.equal(fake.listCalls, 0, '健康订阅期间无轮询普通 list RPC');
+  assert.equal(fake.subscribeCalls, 1, '健康订阅期间无重复订阅请求');
   fake.observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: a({ id: 'm', title: '审批中', status: 'running', pendingPermissions: [] }) } });
   h.timers.fireTimeout(DEBOUNCE_MS); await tick();
   assert.equal(h.states().at(-1).body.attributes.sessions[0].state, 'running', '审批解除的完整 upsert 立即更新为运行中');
@@ -183,7 +196,7 @@ test('R64-05 订阅断开而主机仍在线：fallback 对账直接采用完整�
   oldObserver.error(new Error('subscription stream closed while host alive')); await tick();
   h.setNow(Date.parse('2026-12-23T00:00:50Z'));
   h.timers.fireInterval(FALLBACK_TICK_MS); await tick();
-  assert.equal(fake.listCalls, 2, '恢复对账重新取完整列表一次');
+  assert.equal(fake.listCalls, 0, '重建订阅直接消费首快照，无需额外普通全量');
   assert.deepEqual(fake.refreshes, [], 'R107：恢复对账零逐会话 refresh');
   assert.equal(fake.subscribeCalls, 2, '自动重建订阅，不依赖人工操作或进程重启');
   const recovered = h.states().at(-1);

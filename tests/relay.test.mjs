@@ -3,6 +3,7 @@ import test from 'node:test';
 import { parseRelayHosts } from '../server/relay.ts';
 import { createRelayManager } from '../server/relay-manager.ts';
 import { createReporter, FALLBACK_TICK_MS, HEARTBEAT_MS } from '../server/reporter.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 const tick = () => new Promise((r) => setImmediate(r));
 const settle = async (n = 8) => { for (let i = 0; i < n; i += 1) await tick(); };
@@ -37,17 +38,24 @@ function fakeSettings(values) {
 const baseValues = { enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc', relayHosts: '' };
 
 function fakeDaemon(agents) {
+  const fullEntries = () => agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
   return {
     api: {
       agents: {
         list: async (listOpts) => {
           if (listOpts && listOpts.subscribe) {
+            const entries = fullEntries();
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
             return {
-              entries: [], pageInfo: { hasMore: false, nextCursor: null },
-              subscription: { subscribe() { return () => {}; }, release: async () => {} },
+              entries, pageInfo, subscriptionId: 'sub_relay',
+              subscription: {
+                subscriptionId: 'sub_relay',
+                subscribe(o) { o.snapshot({ entries, pageInfo, subscriptionId: 'sub_relay' }); return () => {}; },
+                release: async () => {},
+              },
             };
           }
-        return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+        return { entries: fullEntries(), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -55,7 +63,7 @@ function fakeDaemon(agents) {
   };
 }
 
-const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
+const running = (id) => withFullSnapshot({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
 
 // --- parseRelayHosts -------------------------------------------------------------------------
 

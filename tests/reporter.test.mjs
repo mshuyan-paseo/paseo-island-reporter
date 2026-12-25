@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, FALLBACK_TICK_MS, SNAPSHOT_RETRY_DELAYS_MS, CONNECT_RETRY_DELAYS_MS } from '../server/reporter.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -50,6 +51,10 @@ function harness(initialAgents, options = {}) {
   let listCalls = 0;
   let subscribeCalls = 0;
   let subscribeFailTimes = options.subscribeFailTimes ?? 0;
+  // 旧 listFailTimes 用例验证首次全量同步失败的盲窗门控；新架构首次同步由订阅首快照驱动，
+  // 这里把剩余失败次数映射为“首快照/后续快照投递不完整页”触发同一 Full list failed 路径。
+  let initialReplayFailures = options.listFailTimes ?? 0;
+  const fullEntries = () => agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
   const daemon = {
     api: {
       agents: {
@@ -57,16 +62,33 @@ function harness(initialAgents, options = {}) {
           if (listOpts && listOpts.subscribe) {
             subscribeCalls += 1;
             if (subscribeCalls <= subscribeFailTimes) throw new Error('subscribe boom');
+            const entries = fullEntries();
+            const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+            const subscriptionId = `sub_reporter_${subscribeCalls}`;
             return {
-              entries: [], pageInfo: { hasMore: false, nextCursor: null },
-              subscription: { subscribe(o) { observer = o; return () => {}; }, release: async () => {} },
+              entries, pageInfo, subscriptionId,
+              subscription: {
+                subscriptionId,
+                subscribe(o) {
+                  observer = o;
+                  // 真实 @getpaseo/client@0.22.4：subscribe 时同步回放首快照。
+                  if (initialReplayFailures > 0) {
+                    initialReplayFailures -= 1;
+                    o.snapshot({ entries: null, pageInfo, subscriptionId });
+                  } else {
+                    o.snapshot({ entries, pageInfo, subscriptionId });
+                  }
+                  return () => {};
+                },
+                release: async () => {},
+              },
             };
           }
           listCalls += 1;
           if (options.onListCall) return options.onListCall(listCalls);
           if (options.listFailTimes && listCalls <= options.listFailTimes) throw new Error('rpc boom');
-          if (options.listFailAfter && listCalls > options.listFailAfter) throw new Error('rpc boom');
-          return { entries: agents.map((a) => ({ agent: { pendingPermissions: [], ...a }, project: null })), pageInfo: { hasMore: false, nextCursor: null } };
+          if (options.listFailAfter !== undefined && listCalls > options.listFailAfter) throw new Error('rpc boom');
+          return { entries: fullEntries(), pageInfo: { hasMore: false, nextCursor: null } };
         },
       },
     },
@@ -98,17 +120,25 @@ function harness(initialAgents, options = {}) {
     upsert(agent) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } }); },
     remove(agentId) { observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId } }); },
     error() { observer.error(new Error('transport lost')); },
-    snapshot() { observer.snapshot({ entries: agents.map((a) => ({ agent: a })), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' }); },
+    snapshot() {
+      if (initialReplayFailures > 0) {
+        initialReplayFailures -= 1;
+        observer.snapshot({ entries: null, pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
+      } else {
+        observer.snapshot({ entries: fullEntries(), pageInfo: { hasMore: false, nextCursor: null }, subscriptionId: 's' });
+      }
+    },
+    snapshotWith(payload) { observer.snapshot({ ...payload, subscriptionId: 's' }); },
     states() { return calls.filter((c) => c.url.includes('/api/states/')); },
     events() { return calls.filter((c) => c.url.includes('/api/events/')); },
   };
 }
 
 // R107：列表条目按真实 Paseo 0.22.4 完整快照（含必填 pendingPermissions）构造。
-const running = (id) => ({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
-const completed = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
-const waiting = (id) => ({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'permission', labels: {}, pendingPermissions: [] });
-const read = (id) => ({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [] });
+const running = (id) => withFullSnapshot({ id, title: id, status: 'running', labels: {}, pendingPermissions: [] });
+const completed = (id) => withFullSnapshot({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'finished', labels: {}, pendingPermissions: [] });
+const waiting = (id) => withFullSnapshot({ id, title: id, status: 'idle', requiresAttention: true, attentionReason: 'permission', labels: {}, pendingPermissions: [] });
+const read = (id) => withFullSnapshot({ id, title: id, status: 'idle', labels: {}, pendingPermissions: [] });
 
 // --- Regression: debounce / coalesce / heartbeat / gating / filtering -------------------------
 
@@ -704,17 +734,22 @@ test('G1-RPT-01: startup fullList fails -> snapshot arrives -> second fullList p
   let resolveSecondList;
   const secondListGate = new Promise((resolve) => { resolveSecondList = resolve; });
   const h = harness([running('a')], {
+    listFailTimes: 1,
     onListCall(callNo) {
-      if (callNo === 1) throw new Error('startup rpc boom');
-      if (callNo === 2) return secondListGate;
-      return { entries: [{ agent: running('a') }], pageInfo: { hasMore: false, nextCursor: null } };
+      if (callNo === 1) return secondListGate;
+      return { entries: [{ agent: running('a'), project: null }], pageInfo: { hasMore: false, nextCursor: null } };
     },
   });
   await h.reporter.start();
   await tick();
-  h.snapshot();
+  assert.ok(h.logs.some((m) => m.includes('Full list failed (x1)')), '首次同步失败进入盲窗');
+  // 订阅再次投递完整首快照（含下一页游标），后续页请求挂起：第二轮全量同步仍在途。
+  h.snapshotWith({
+    entries: [{ agent: running('a'), project: null }],
+    pageInfo: { hasMore: true, nextCursor: 'pending-page-2', prevCursor: null },
+  });
   await tick();
-  // Second fullList is still pending: heartbeat and settings callback MUST emit 0 POSTs.
+  // Second full sync is still pending: heartbeat and settings callback MUST emit 0 POSTs.
   h.timers.fireInterval(HEARTBEAT_MS);
   await tick();
   h.settings.set({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: '公司-pc', relayHosts: '' });
@@ -723,7 +758,7 @@ test('G1-RPT-01: startup fullList fails -> snapshot arrives -> second fullList p
   await tick();
   assert.equal(h.states().length, 0, 'no false 0 while second fullList is still in flight');
   // Once the real fullList resolves, reporting resumes normally with state 1.
-  resolveSecondList({ entries: [{ agent: running('a') }], pageInfo: { hasMore: false, nextCursor: null } });
+  resolveSecondList({ entries: [{ agent: running('a'), project: null }], pageInfo: { hasMore: false, nextCursor: null } });
   await tick();
   h.timers.flushTimeouts();
   await tick();
@@ -863,9 +898,8 @@ test('route acquisition failure (target offline) backs off 2s/5s/10s/30s and nev
 });
 
 test('mid-run route loss keeps the last known session count (never a false 0) until recovery', async () => {
-  // First fullList succeeds (sessions known); every later RPC fails, simulating a
-  // lost route to the target host while the local daemon connection stays up.
-  const h = harness([running('a')], { listFailAfter: 1 });
+  // 首次订阅首快照成功（sessions known）；此后普通回退全量 RPC 全部失败，模拟目标主机路由丢失。
+  const h = harness([running('a')], { listFailAfter: 0 });
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
@@ -979,12 +1013,11 @@ test('G2-RPT-01: 25 synthetic worst-case flapping cycles (error -> rebuild witho
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
+  h.setSubscribeFailTimes(1000); // 合成最坏情况：每次重建都失败/无健康数据到达
   const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
   const recoveryLogs = () => h.logs.filter((m) => m.includes('Directory subscription recovered'));
-  // Worst-case SYNTHETIC flapping (see the S3 note above for the real-host boundary): each round
-  // errors, the clock advances past resubDelay, and the fallback tick successfully re-establishes the
-  // subscription — but the new subscription delivers NO snapshot/update before the next error.
-  // Mere re-establishment must not claim recovery.
+  // Worst-case SYNTHETIC flapping: each runtime error is followed by a due rebuild attempt that
+  // yields NO healthy snapshot/update (establishment fails); mere attempts must not claim recovery.
   for (let i = 1; i <= 25; i += 1) {
     h.error();
     await tick();
@@ -998,8 +1031,10 @@ test('G2-RPT-01: 25 synthetic worst-case flapping cycles (error -> rebuild witho
   assert.ok(errorLogs()[1].includes('x10'), 'tenth line carries count 10');
   assert.ok(errorLogs()[2].includes('x20'), 'twentieth line carries count 20');
   assert.equal(recoveryLogs().length, 0, 're-establishment without healthy data must not emit a false recovery line');
-  // A healthy snapshot finally arrives: exactly ONE recovery line carrying the full 25-error streak.
-  h.snapshot();
+  // 重建最终成功：真实 SDK 同步回放完整首快照（健康数据），恰好一条带完整 25 连败计数的恢复日志。
+  h.setSubscribeFailTimes(0);
+  h.setNow(base + 26 * 60_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
   await tick();
   await tick();
   assert.equal(recoveryLogs().length, 1, 'healthy snapshot logs exactly one recovery line');
@@ -1019,6 +1054,7 @@ test('G2-RPT-01: snapshot success resets the runtime error streak with one recov
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
+  h.setSubscribeFailTimes(1000); // 退避到点的重建不含健康数据（建立失败），不得重置连败计数
   const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
   const recoveryLogs = () => h.logs.filter((m) => m.includes('Directory subscription recovered'));
   h.error(); h.error(); h.error();
@@ -1049,6 +1085,7 @@ test('G2-RPT-01: valid upsert/remove update events reset the error streak with o
   await h.reporter.start();
   h.timers.flushTimeouts();
   await tick();
+  h.setSubscribeFailTimes(1000); // 重建不含健康数据；改由订阅上有效的 upsert/remove 证明恢复
   const errorLogs = () => h.logs.filter((m) => m.includes('Directory subscription failed'));
   const recoveryLogs = () => h.logs.filter((m) => m.includes('Directory subscription recovered'));
   h.error(); h.error(); h.error();
@@ -1088,28 +1125,35 @@ test('G2-RPT-01: valid upsert/remove update events reset the error streak with o
 // --- Dispatch 134-A / G2-RPT-02: fullList pagination must not overwrite in-window updates --------
 
 test('G2-RPT-02: fullList pagination cannot overwrite updates arriving in its await window (worst-case timing)', async () => {
-  // The resync fullList page is held suspended; while it waits, real subscription updates land
-  // (status update + creation + removal). The page then returns the OLD snapshot (a,b running).
+  // R107-r2：订阅回放的完整首快照带下一页游标，后续游标页请求被挂起；等待期间实时更新到达
+  // （a 完成、c 新建、b 删除），随后较旧后续页落地，窗口增量回放不得被旧页覆盖。
   let releasePage = null;
-  const stalePage = { entries: [{ agent: running('a') }, { agent: running('b') }], pageInfo: { hasMore: false, nextCursor: null } };
+  const staleFirst = {
+    entries: [{ agent: running('a'), project: null }, { agent: running('b'), project: null }],
+    pageInfo: { hasMore: true, nextCursor: 'stale-page-2', prevCursor: null },
+  };
+  const staleSecond = {
+    entries: [{ agent: running('a'), project: null }, { agent: running('b'), project: null }],
+    pageInfo: { hasMore: false, nextCursor: null },
+  };
   const h = harness([running('a'), running('b')], {
     onListCall: (n) => {
-      if (n === 2) return new Promise((resolve) => { releasePage = () => resolve(stalePage); });
-      return { entries: [{ agent: running('a') }, { agent: running('b') }], pageInfo: { hasMore: false, nextCursor: null } };
+      if (n === 1) return new Promise((resolve) => { releasePage = () => resolve(staleSecond); });
+      throw new Error(`unexpected extra list call ${n}`);
     },
   });
-  await h.reporter.start(); // list call 1: startup fullList (a,b running)
+  await h.reporter.start(); // 订阅首快照完整落库（a,b running），无额外非订阅请求
   h.timers.flushTimeouts();
   await tick();
-  h.snapshot(); // resync -> list call 2 suspended in its pagination await window
+  h.snapshotWith(staleFirst); // 同步回放较旧首页并续翻下一页；后续页请求在窗口内挂起
   await tick();
-  assert.ok(releasePage, 'second fullList page is in flight');
+  assert.ok(releasePage, '后续游标页请求在途');
   // Real updates arrive while the page is suspended.
   h.upsert(completed('a')); // status update: a finished
   h.upsert(running('c')); // creation: c appears
   h.remove('b'); // removal: b disappears
   await tick();
-  releasePage(); // the OLD page (a,b running; no c) lands late
+  releasePage(); // 较旧后续页（a,b running；无 c）迟到落地
   await tick();
   await tick();
   h.timers.fireInterval(HEARTBEAT_MS); // force a snapshot of the reconciled state
