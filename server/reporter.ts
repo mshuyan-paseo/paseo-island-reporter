@@ -194,6 +194,23 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
+  /**
+   * R113: only a directory sync that actually committed a complete, validated snapshot may mark the
+   * current directory subscription healthy. A delivered first page, a failed multi-page
+   * continuation and a superseded generation must never do so. `expected` pins the instance the
+   * snapshot was delivered on: a late replay from an old/released subscription cannot heal a newer
+   * one. Plain fallback reconciliation omits it and requires only that an established subscription
+   * is still alive (the error callback tears it down to null).
+   */
+  function markSubscriptionHealthy(expected?: OwnedSubscription<PaseoAgentListResult>): void {
+    if (stopped || !subscription) return;
+    if (expected !== undefined && subscription !== expected) return;
+    subHealthy = true;
+    subEstablishFailures = 0;
+    resubDelay = 5000;
+    resetSubErrorStreak();
+  }
+
   // G2-8 / R2-G2-04 (dispatch 65-B, C2): redact-then-cap detail and the first+every-10th throttle
   // now live in the shared log-hygiene module so relay-manager and the entry use the same contract.
 
@@ -407,6 +424,9 @@ export function createReporter(deps: ReporterDeps) {
     pageInfo?: { hasMore?: unknown; nextCursor?: unknown } | null;
   } | null | undefined;
 
+  /** R113: explicit outcome of a full directory sync so callers never infer success from a resolved promise. */
+  type FullSyncResult = "committed" | "failed" | "superseded";
+
   /**
    * R107-r2 unified full sync: consumes a complete first page (a plain agents.list page or the
    * complete first snapshot carried by the owned directory subscription), follows cursor pages
@@ -414,8 +434,8 @@ export function createReporter(deps: ReporterDeps) {
    * realtime deltas received during the window. Any contract/pagination violation throws inside
    * the existing catch: old `agents` snapshot is preserved and reporting/heartbeat keep running.
    */
-  async function runFullSync(firstPageSource: ListedPageResult | (() => Promise<ListedPageResult>)): Promise<void> {
-    if (!daemon || stopped) return;
+  async function runFullSync(firstPageSource: ListedPageResult | (() => Promise<ListedPageResult>)): Promise<FullSyncResult> {
+    if (!daemon || stopped) return "superseded";
     const activeDaemon = daemon;
     const generation = ++listGeneration;
     const deltas = new Map<string, { kind: "upsert"; agent: AgentLike } | { kind: "remove" }>();
@@ -428,7 +448,7 @@ export function createReporter(deps: ReporterDeps) {
         : firstPageSource;
       let pageCount = 0;
       for (;;) {
-        if (stopped || generation !== listGeneration) return;
+        if (stopped || generation !== listGeneration) return "superseded";
         pageCount += 1;
         if (!pageResult || typeof pageResult !== "object" || !Array.isArray(pageResult.entries)) {
           throw new Error("Full-list contract violation: page is missing an entries array");
@@ -466,13 +486,13 @@ export function createReporter(deps: ReporterDeps) {
           throw new Error("Full-list pagination contract violation: hasMore=true requires a fresh non-empty nextCursor");
         }
         seenCursors.add(next);
-        if (stopped || generation !== listGeneration) return;
+        if (stopped || generation !== listGeneration) return "superseded";
         pageResult = await activeDaemon.api.agents.list({
           page: { limit: PAGE_LIMIT, cursor: next },
           filter: { includeBackground: true },
         });
       }
-      if (stopped || generation !== listGeneration) return;
+      if (stopped || generation !== listGeneration) return "superseded";
       // R107（240-N/r2）：真实 Paseo 0.22.4 的分页条目已是完整 AgentSnapshotPayload，直接采用，
       // 不再逐会话调用 PaseoAgentHandle.refresh()（消除 N+1 RPC，也不存在“刷新瞬时失败降级”）。
       // 所有页全部校验通过后才原子替换 agents；归档会话按真实协议不出现在默认列表中（列表缺省
@@ -503,13 +523,15 @@ export function createReporter(deps: ReporterDeps) {
       // so skipping here can neither lose nor duplicate the delivery. prunePendingAlerts() inside
       // recompute() has already rolled the token back for viewed/recovered alerts (no back-send).
       if (closedFirstListBlindWindow && activeAlertToken !== confirmedAlertToken && !snapshotInFlight) flushImmediately();
+      return "committed";
     } catch (err) {
       // A transient RPC/contract error must not become an uncaught rejection or block the heartbeat /
       // subscription rebuild; redacted + capped + throttled (G2-8). A superseded or stopped run
       // stays silent (G2-RPT-02).
-      if (stopped || generation !== listGeneration) return;
+      if (stopped || generation !== listGeneration) return "superseded";
       listFailStreak += 1;
       if (shouldLogFailure(listFailStreak)) log(`Full list failed (x${listFailStreak}): ${cappedDetail(err)}`);
+      return "failed";
     } finally {
       if (listWindow === deltas) listWindow = null;
     }
@@ -519,10 +541,15 @@ export function createReporter(deps: ReporterDeps) {
   async function fullList(): Promise<void> {
     if (!daemon || stopped) return;
     const activeDaemon = daemon;
-    await runFullSync(() => activeDaemon.api.agents.list({
+    const result = await runFullSync(() => activeDaemon.api.agents.list({
       page: { limit: PAGE_LIMIT },
       filter: { includeBackground: true },
     }));
+    // R113: a plain fallback reconciliation that fully committed while the established directory
+    // subscription is still alive (the error callback tears it down to null) restores health, so
+    // the 45s tick stops repeating and later replays are trusted again. Failed or superseded runs
+    // never write health; a newer generation owns the outcome.
+    if (result === "committed") markSubscriptionHealthy();
   }
 
   function applyUpdate(message: { type?: string; payload?: unknown }): void {
@@ -581,6 +608,16 @@ export function createReporter(deps: ReporterDeps) {
       // directly through the same validated, delta-replaying full sync; never run an extra plain
       // fullList() before subscribing. Only later snapshot replays (reconnect) or an unhealthy
       // fallback tick trigger another full sync.
+      // R113: a delivered snapshot (initial replay or silent-reconnect replay) is only the first
+      // page of a directory sync. Health is never granted on delivery or on "await initial.task"
+      // completion; it is granted only when THIS still-current subscription's sync actually
+      // commits every page. If a continuation page fails, the established listener stays attached
+      // (incremental updates are not lost) while subHealthy remains false so the 45s fallback tick
+      // runs plain fullList(); that later commit restores health. A superseded run defers to the
+      // newest generation and never writes health itself.
+      const syncSnapshot = (firstPage: ListedPageResult): Promise<void> => runFullSync(firstPage).then((syncResult) => {
+        if (syncResult === "committed") markSubscriptionHealthy(established);
+      });
       const initial: { task: Promise<void> | null } = { task: null };
       let capturingInitialReplay = true;
       try {
@@ -588,12 +625,12 @@ export function createReporter(deps: ReporterDeps) {
           snapshot: (snapshot) => {
             // r3：旧/已失效订阅的迟到回放不得把当前实例误标为健康或触发额外同步。
             if (stopped || subscription !== established) return;
-            subHealthy = true;
-            resubDelay = 5000;
-            resetSubErrorStreak(); // G2-RPT-01: healthy snapshot data resets the runtime-error streak
-            // G1-RPT-01: only a successful paginated runFullSync() may open firstListSucceeded after
-            // real entries land in `agents`.
-            const task = runFullSync(snapshot as ListedPageResult);
+            // R113: health is revoked until this run proves the directory complete and commits, so
+            // a failed multi-page continuation can never leave the fallback tick short-circuited.
+            subHealthy = false;
+            // G1-RPT-01/RPT-R1: only a successful paginated runFullSync() may open
+            // firstListSucceeded (and flush blind-window alerts) after real entries land in `agents`.
+            const task = syncSnapshot(snapshot as ListedPageResult);
             if (capturingInitialReplay && initial.task === null) initial.task = task;
           },
           update: (message) => applyUpdate(message as { type?: string; payload?: unknown }),
@@ -628,16 +665,12 @@ export function createReporter(deps: ReporterDeps) {
         capturingInitialReplay = false;
       }
       if (initial.task) await initial.task;
-      else await runFullSync(result as ListedPageResult);
-      // r3：等待多页首快照期间若当前订阅已 error/被替换或实例已停止，绝不能把 subHealthy
-      // 写回 true（否则周期 tick 会被短路，永久丢失订阅重建与回退全量对账）。
-      if (stopped || subscription !== established) return;
-      subHealthy = true;
-      subEstablishFailures = 0;
-      // G2-RPT-01 rework (134-A): do NOT reset the runtime-error streak here. A successful
-      // (re)establishment that delivers no data yet is not recovery; under real flapping
-      // (error -> rebuild -> error before any snapshot/update) resetting here would emit a false
-      // "recovered" line every cycle. The streak resets only on healthy snapshot/update data.
+      else await syncSnapshot(result as ListedPageResult);
+      // R113/r3: health (subHealthy, subEstablishFailures, resubDelay and the runtime-error streak)
+      // is written only by markSubscriptionHealthy() after a committed sync of this still-current
+      // subscription. If the subscription errored or was replaced while the multi-page first
+      // snapshot was in flight, `subscription` is null or a newer instance, so neither a late
+      // commit nor a superseded result can write subHealthy=true here.
     } catch (err) {
       subHealthy = false;
       // B1-4 (dispatch 44-Y): establishment failures must not be silent. Log a redacted,
