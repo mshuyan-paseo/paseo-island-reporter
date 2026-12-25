@@ -1066,8 +1066,11 @@ test('G2-RPT-01: snapshot success resets the runtime error streak with one recov
   await tick();
   await tick();
   assert.equal(recoveryLogs().length, 0, 're-establishment alone is not recovery');
-  // A healthy snapshot frame is real data: it resets the streak and logs exactly one recovery line.
-  h.snapshot();
+  // 重建最终成功：真实 SDK 同步回放完整健康首快照，重置连败并记录恰好一条恢复日志。
+  h.setSubscribeFailTimes(0);
+  h.setNow(base + 120_000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick();
   await tick();
   await tick();
   assert.equal(recoveryLogs().length, 1, 'snapshot success logs one recovery line');

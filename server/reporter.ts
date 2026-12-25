@@ -433,6 +433,15 @@ export function createReporter(deps: ReporterDeps) {
         if (!pageResult || typeof pageResult !== "object" || !Array.isArray(pageResult.entries)) {
           throw new Error("Full-list contract violation: page is missing an entries array");
         }
+        const pageInfo = pageResult.pageInfo;
+        if (
+          !pageInfo ||
+          typeof pageInfo !== "object" ||
+          Array.isArray(pageInfo) ||
+          typeof pageInfo.hasMore !== "boolean"
+        ) {
+          throw new Error("Full-list pagination contract violation: pageInfo must be a non-null object with boolean hasMore");
+        }
         for (const entry of pageResult.entries) {
           const agent = entryAgent(entry);
           if (!agent) {
@@ -447,8 +456,8 @@ export function createReporter(deps: ReporterDeps) {
           }
           collected.set(agent.id, agent);
         }
-        const pageInfo = pageResult.pageInfo;
-        if (!pageInfo?.hasMore) break;
+        // 仅当协议明示 hasMore === false 才视为完整末页；缺失/null/非布尔值已在上面拒绝。
+        if (pageInfo.hasMore === false) break;
         if (pageCount >= MAX_PAGES) {
           throw new Error(`Full-list pagination contract violation: reached MAX_PAGES (${MAX_PAGES}) while hasMore remained true`);
         }
@@ -565,7 +574,8 @@ export function createReporter(deps: ReporterDeps) {
         resubDelay = Math.min(resubDelay * 2, 30_000);
         return;
       }
-      subscription = result.subscription;
+      const established = result.subscription;
+      subscription = established;
       // R107-r2: real OwnedSubscription.subscribe(observer) synchronously replays the complete
       // initial snapshot (and again after a silent transport reconnect). Consume that snapshot
       // directly through the same validated, delta-replaying full sync; never run an extra plain
@@ -574,8 +584,10 @@ export function createReporter(deps: ReporterDeps) {
       const initial: { task: Promise<void> | null } = { task: null };
       let capturingInitialReplay = true;
       try {
-        observerCleanup = result.subscription.subscribe({
+        observerCleanup = established.subscribe({
           snapshot: (snapshot) => {
+            // r3：旧/已失效订阅的迟到回放不得把当前实例误标为健康或触发额外同步。
+            if (stopped || subscription !== established) return;
             subHealthy = true;
             resubDelay = 5000;
             resetSubErrorStreak(); // G2-RPT-01: healthy snapshot data resets the runtime-error streak
@@ -586,6 +598,9 @@ export function createReporter(deps: ReporterDeps) {
           },
           update: (message) => applyUpdate(message as { type?: string; payload?: unknown }),
           error: () => {
+            // 已被新订阅替换的旧实例迟到 error 不得拆掉当前订阅；当前实例首次 error 后
+            // subscription 已为 null，后续重复 error 仍沿用既有节流/退避语义。
+            if (stopped || (subscription !== null && subscription !== established)) return;
             subHealthy = false;
             observerCleanup?.();
             observerCleanup = null;
@@ -614,6 +629,9 @@ export function createReporter(deps: ReporterDeps) {
       }
       if (initial.task) await initial.task;
       else await runFullSync(result as ListedPageResult);
+      // r3：等待多页首快照期间若当前订阅已 error/被替换或实例已停止，绝不能把 subHealthy
+      // 写回 true（否则周期 tick 会被短路，永久丢失订阅重建与回退全量对账）。
+      if (stopped || subscription !== established) return;
       subHealthy = true;
       subEstablishFailures = 0;
       // G2-RPT-01 rework (134-A): do NOT reset the runtime-error streak here. A successful

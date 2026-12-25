@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS } from '../server/reporter.ts';
+import { createReporter, DEBOUNCE_MS, FALLBACK_TICK_MS, HEARTBEAT_MS } from '../server/reporter.ts';
 import { fullSnapshot, snapshotPage } from './helpers/full-snapshot.mjs';
 
 // 240-N-r2 / R107：收紧完整快照结构校验、强制 {agent} 包装、分页 fail-closed 与真实订阅语义。
@@ -9,6 +9,7 @@ const tick = async (rounds = 60) => {
 };
 const T1 = '2026-12-25T08:00:10.000Z';
 const T2 = '2026-12-25T08:00:20.000Z';
+const T3 = '2026-12-25T08:00:30.000Z';
 const NOW0 = Date.parse('2026-12-25T08:00:00Z');
 const MAX_PAGES = 50;
 const PAGE_LIMIT = 200;
@@ -328,4 +329,121 @@ test('R2-07 已达 MAX_PAGES=50 仍 hasMore=true：显式拒绝，绝不清空�
   assert.equal(body.state, '1', '旧快照保留，不得提交 50 页截断结果');
   assert.deepEqual(sessionStates(body), { m: 'waiting' });
   h.reporter.stop();
+});
+
+// --- 240-N-r3：r2 重构引入的两处必修缺陷回归 ------------------------------------------------
+
+test('R3-01 多页首快照在途 error：不得被写回 subHealthy=true；退避前回退 tick 仍普通全量，到点重建订阅并恢复实时更新', async () => {
+  const fake = directoryFake();
+  const runningA = fullSnapshot('a', { title: 'a', status: 'running', updatedAt: T1 });
+  fake.listAgents = [runningA];
+  let resolvePage2;
+  const page2Pending = new Promise((resolve) => { resolvePage2 = resolve; });
+  fake.handlers.subscribe = () => {
+    if (fake.subscribeCalls === 1) {
+      return {
+        entries: [{ agent: runningA, project: null }],
+        pageInfo: { hasMore: true, nextCursor: 'r3-page-2', prevCursor: null },
+      };
+    }
+    return snapshotPage(fake.listAgents);
+  };
+  fake.handlers.list = (opts) => {
+    const cursor = opts.page?.cursor;
+    if (!cursor) return snapshotPage(fake.listAgents);
+    if (cursor === 'r3-page-2') return page2Pending;
+    throw new Error(`unexpected cursor ${cursor}`);
+  };
+  const h = reporterHarness(fake);
+  const plainFullListCalls = () => fake.listLog.filter((e) => e.kind === 'list').length;
+  const continuationPageCalls = () => fake.listLog.filter((e) => e.kind === 'page').length;
+  const starting = h.reporter.start();
+  await tick(20);
+  assert.equal(fake.subscribeCalls, 1);
+  assert.equal(continuationPageCalls(), 1, '首快照 hasMore=true，第二页请求在途');
+  assert.equal(plainFullListCalls(), 0, '多页首快照在途期间无额外普通全量首拉');
+  const oldObserver = fake.observer;
+  oldObserver.error(new Error('subscription error while initial multi-page sync pending'));
+  await tick();
+  assert.equal(fake.releaseCalls, 1, 'error 回调释放当前订阅');
+  // 主机状态在错误后已变化：a 进入待审批。恢复在途第二页（空末页）后完成启动。
+  fake.listAgents = [fullSnapshot('a', { title: 'a', status: 'running', pendingPermissions: [{ id: 'perm-r3' }], updatedAt: T2 })];
+  resolvePage2(snapshotPage([]));
+  await starting;
+  await tick();
+  // error 已清空 subscription，attemptConnect 收尾可立即以普通分页全量兜底一次；关键是之后仍保持不健康。
+  assert.equal(plainFullListCalls(), 1, '启动收尾仅一次普通全量兜底（因订阅已在途丢失）');
+  assert.equal(continuationPageCalls(), 1, '首轮仅一次游标续翻');
+
+  // r3 缺陷：此时 subHealthy 被错误写回 true，下一 tick 在顶部静默短路；修复后应走普通全量对账。
+  h.setNow(NOW0 + 1000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick(80);
+  assert.equal(plainFullListCalls(), 2, 'error 后 subHealthy=false，退避前回退 tick 必须再次普通分页全量对账');
+  assert.equal(fake.subscribeCalls, 1, '未到重订阅退避时刻不得提前重建');
+  assert.equal(fake.refCalls.length, 0, '零逐会话 refresh');
+  h.timers.fireTimeout(DEBOUNCE_MS);
+  await tick();
+  assert.deepEqual(sessionStates(h.states().at(-1).body), { a: 'waiting' }, '回退普通全量恢复主机待审批新状态');
+
+  // 到重订阅退避时刻（error 时 nextResubAt=NOW0+5000）：自动重建订阅并恢复实时更新。
+  h.setNow(NOW0 + 6000);
+  h.timers.fireInterval(FALLBACK_TICK_MS);
+  await tick(80);
+  assert.equal(fake.subscribeCalls, 2, '退避到点自动重建目录订阅');
+  assert.equal(plainFullListCalls(), 2, '重建仅消费同步回放首快照，不再叠加普通全量');
+  assert.equal(continuationPageCalls(), 1, '重建首快照单页完成，无多余续翻');
+  assert.notEqual(fake.observer, oldObserver, '新订阅 observer 已生效');
+  h.timers.fireTimeout(DEBOUNCE_MS);
+  await tick();
+  assert.deepEqual(sessionStates(h.states().at(-1).body), { a: 'waiting' }, '重建后状态保持一致');
+  fake.update(fullSnapshot('a', { title: 'a', status: 'running', pendingPermissions: [], updatedAt: T3 }));
+  await tick();
+  h.timers.fireTimeout(DEBOUNCE_MS);
+  await tick();
+  assert.deepEqual(sessionStates(h.states().at(-1).body), { a: 'running' }, '重建后的订阅继续驱动实时更新');
+  h.reporter.stop();
+});
+
+async function assertMalformedPageInfo(label, pageInfo, includePageInfo = true) {
+  const fake = directoryFake();
+  const h = await startWaitingSteady(fake);
+  const postsBefore = h.states().length;
+  const changed = fullSnapshot('m', { title: '审批中', status: 'running', pendingPermissions: [], updatedAt: T2 });
+  const badPage = { entries: [{ agent: changed, project: null }] };
+  if (includePageInfo) badPage.pageInfo = pageInfo;
+  fake.emitSnapshot(badPage);
+  await tick();
+  assert.ok(
+    h.logs.some((m) => m.includes('Full list failed (x1)') && m.includes('pageInfo')),
+    `${label}: 必须记录 pageInfo 契约错误并走 Full list failed，实际日志: ${h.logs.join(' | ')}`,
+  );
+  assert.deepEqual(fake.refCalls, [], '不退回逐会话 refresh');
+  h.timers.fireTimeout(DEBOUNCE_MS);
+  h.timers.fireInterval(HEARTBEAT_MS);
+  await tick();
+  assert.equal(h.states().length, postsBefore + 1, '心跳继续上报一次');
+  const body = h.states().at(-1).body;
+  assert.equal(body.state, '1', `${label}: 不得清空提交半截列表或发假计数`);
+  assert.deepEqual(sessionStates(body), { m: 'waiting' }, `${label}: 旧快照保留`);
+  h.reporter.stop();
+}
+
+test('R3-02 pageInfo 缺失：显式 Full list failed，保留旧快照不发假计数', async () => {
+  await assertMalformedPageInfo('pageInfo 缺失', undefined, false);
+});
+test('R3-02 pageInfo 为 null：显式 Full list failed，保留旧快照不发假计数', async () => {
+  await assertMalformedPageInfo('pageInfo null', null);
+});
+test('R3-02 pageInfo.hasMore 缺失：显式 Full list failed，保留旧快照不发假计数', async () => {
+  await assertMalformedPageInfo('hasMore 缺失', {});
+});
+test('R3-02 pageInfo.hasMore 为 null：显式 Full list failed，保留旧快照不发假计数', async () => {
+  await assertMalformedPageInfo('hasMore null', { hasMore: null, nextCursor: null });
+});
+test('R3-02 pageInfo.hasMore 为非布尔字符串：显式 Full list failed，保留旧快照不发假计数', async () => {
+  await assertMalformedPageInfo('hasMore 字符串', { hasMore: 'false', nextCursor: null });
+});
+test('R3-02 pageInfo.hasMore 为非布尔数字：显式 Full list failed，保留旧快照不发假计数', async () => {
+  await assertMalformedPageInfo('hasMore 数字', { hasMore: 0, nextCursor: null });
 });
