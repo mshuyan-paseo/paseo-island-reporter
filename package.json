@@ -1,7 +1,7 @@
 {
   "name": "paseo-island-reporter",
   "private": true,
-  "version": "0.1.23",
+  "version": "0.1.24",
   "type": "module",
   "files": [
     "paseo-plugin.json",
