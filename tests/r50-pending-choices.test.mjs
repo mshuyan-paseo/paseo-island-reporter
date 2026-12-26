@@ -105,8 +105,12 @@ test('R50 summarizePendingChoices defensive: malformed, missing and hostile shap
   for (const value of badDocs) {
     assert.deepEqual(summarize(value, NOW), zero, `malformed metadata value must fail closed: ${String(value?.cards ?? value)}`);
   }
-  // Minimal well-formed legacy doc (no version/updatedAt) still counts.
-  assert.deepEqual(summarize({ archivedAt: null, cards: { c1: card() } }, NOW), { count: 1, earliestExpiresAt: NOW + 60_000 });
+  // R143 strict envelope: the old minimal doc without version/agentId/nextSeq/updatedAt fails closed.
+  assert.deepEqual(summarize({ archivedAt: null, cards: { c1: card() } }, NOW), zero);
+  // A v0.4.1 card without `resolved` is still valid inside a complete v1 document.
+  const legacyCard = card({ cardId: 'legacy' });
+  delete legacyCard.resolved;
+  assert.deepEqual(summarize(doc([legacyCard]), NOW), { count: 1, earliestExpiresAt: NOW + 60_000 });
 
   const badCards = {
     a: null,
@@ -127,8 +131,9 @@ test('R50 summarizePendingChoices defensive: malformed, missing and hostile shap
   assert.equal(summarize({ archivedAt: null, cards: { nan: { submission: null, resolved: null, expiresAt: Number.NaN } } }, NOW).count, 0);
   assert.equal(summarize({ archivedAt: null, cards: { inf: { submission: null, resolved: null, expiresAt: Number.POSITIVE_INFINITY } } }, NOW).count, 0);
   assert.equal(summarize({ archivedAt: null, cards: { str: { submission: null, resolved: null, expiresAt: String(NOW + 5000) } } }, NOW).count, 0);
-  // Fractional finite future timestamps are accepted by the numeric contract.
-  assert.deepEqual(summarize({ archivedAt: null, cards: { frac: { submission: null, resolved: null, expiresAt: NOW + 5000.5 } } }, NOW), { count: 1, earliestExpiresAt: NOW + 5000.5 });
+  // R143 strict integer contract: fractional expiresAt is rejected by storedChoiceCardSchema and
+  // invalidates the whole document (fail-closed zero).
+  assert.deepEqual(summarize(doc([card({ expiresAt: NOW + 5000.5 })]), NOW), zero);
   // Cyclic objects never recurse.
   const cyclic = { archivedAt: null, cards: {} };
   cyclic.cards.self = cyclic;
@@ -239,7 +244,8 @@ test('R50 classify: agent resolved withdrawn/answered_in_chat/superseded restore
     assert.equal(classify.classifyState(mainAgent({ status: 'running' }, d), undefined, NOW), 'running', `resolved ${reason} releases waiting`);
     assert.equal(classify.classifyState(mainAgent({ status: 'idle', requiresAttention: true, attentionReason: 'finished' }, d), undefined, NOW), 'completed', `resolved ${reason} restores completed`);
   }
-  // Resolved wins even when submission is still null and expiry is in the future; unknown non-null too.
+  // Resolved wins even when submission is still null and expiry is in the future. Under R143 the
+  // malformed resolved shapes below invalidate the whole document, which also releases waiting.
   for (const res of [resolved('withdrawn'), resolved('answered_in_chat'), resolved('superseded'), { at: NOW, reason: 'withdrawn' }, { reason: 'other' }, {}]) {
     assert.equal(classify.classifyState(mainAgent({ status: 'running' }, doc([card({ resolved: res })])), undefined, NOW), 'running');
   }

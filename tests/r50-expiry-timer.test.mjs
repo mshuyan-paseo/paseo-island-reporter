@@ -54,7 +54,10 @@ function choicesDoc(cards, over = {}) {
 const submission = (over = {}) => ({ action: 'ok', selectedIds: ['a'], messageId: 'm1', submittedAt: NOW - 1, sendFailed: false, ...over });
 const resolved = (reason) => ({ at: NOW - 1, reason });
 const agent = (id, status, over = {}) => withFullSnapshot({ id, title: id, status, labels: {}, pendingPermissions: [], ...over });
-const withChoices = (a, docValue) => ({ ...a, metadata: { ...(a.metadata ?? {}), [CHOICES_KEY]: docValue } });
+// R143: a session-workbench choices document is owned by the agent whose metadata stores it.
+// Existing timer/relay fixtures predate ownership validation and share one helper; bind each
+// injected document to that agent's id so they keep exercising the timer instead of rejection.
+const withChoices = (a, docValue) => ({ ...a, metadata: { ...(a.metadata ?? {}), [CHOICES_KEY]: { ...docValue, agentId: a.id } } });
 
 function fakeTimers() {
   const timeouts = new Map();
