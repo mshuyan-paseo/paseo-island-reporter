@@ -2,7 +2,7 @@
 
 把本机 Paseo 主会话的实时状态上报到 Home Assistant，供 iPhone 灵动岛汇总显示。插件只观察主会话；跨主机汇总、显示拼装与推送全部由 Home Assistant 侧完成。可选地，插件可经本机守护进程的主机路由代其他主机上报（relayHosts），写入被代报主机原有的传感器，供其网络出口受限时代为送达 HA。
 
-### Unreleased
+### v0.1.27（2026-12-26）
 
 - **R143 r4（跨主机执行会话 242-IR-r143 r4，最后 1 点精准封箱 N2：普通非 Proxy 数组逐项实时读取时序）**：在 r3 提交 `774eb5ac` 之上严格追加单笔新提交（不 amend/rebase，版本保持 `0.1.26`，仅推 `feat/r143-r50-strict-ownership`）。D1–D4 与 N1 已全通过（D4 100/100 0 违规、N1 13/13、3/3 变异全杀），r4 仅收口 N2：入口 `types.isProxy` 已彻底拒收任意 JS Proxy 数组，普通非 Proxy 数组不再预取后续元素引用到不可变快照；`server/pending-choices.ts` 删除 `snapshotArray`，新增 `validateArrayElements`（首守卫 `!Array.isArray(value) || types.isProxy(value)` 保持 D4 fail-closed 且零 length/索引读取；初始 length>max 立即失败；随后 `for (let i=0; i<value.length; i++)` 实时读取当前 `value[i]` 并立即完整校验该元素；循环内 `index>=maxLength` 硬上限及时失败防自增死循环；循环后按有效解析输出长度 `max(初始预分配长度, 已赋值最高索引+1)` 校验 min/max），`groups`/`items`/`actions`/`selectedIds` 全部改用逐项实时循环，元素 getter 替换后续项、push/pop、索引访问器依赖前项副作用与真实 `zod@4.6.7` 完全一致（C1–C9 + 补充 selectedIds/actions 共 10 条回归，真实 `SESSION_WORKBENCH_ROOT` + `zod@4.6.7` 全新实例 oracle 对照）。`tests/r143-r2-zod-parity.test.mjs` 扩至 21 条：父提交 `774eb5ac` 上先红 `pass 11 / fail 10 / skipped 0`（C1–C9 全部失配），修复后 `21/21` 全绿；全量 `npm test`（带 `SESSION_WORKBENCH_ROOT`）344/344、0 skipped；`typecheck`/`build:check`/`check-host-compile --managed-install`/`check-requirements`/`check-docs`/`check-log-sanitize`/`check-ui-contract` 全部 PASS；`REQUIREMENTS.md` REQ-17 追加验收 12 与 10 条 r4 绑定。
 
