@@ -1,8 +1,9 @@
 import type { AgentLike } from "./agent-fields.ts";
 import type { IslandSession, IslandState } from "../shared/types.ts";
-import { classifyState, officialStateBucket } from "./classify.ts";
+import { classifyState, deriveAgentUnifiedState } from "./classify.ts";
 import { isMainCandidateIgnoringClosed, isMainSession, resolveLocalParentId } from "./filter.ts";
 import { readWorkbenchReview, type WorkbenchReview } from "./session-workbench-review.ts";
+import { aggregateUnifiedSessionState, type UnifiedSessionState } from "../shared/session-state-machine.ts";
 
 export interface Transition {
   agent_id: string;
@@ -152,26 +153,37 @@ export class SessionTracker {
       if (!byId.has(id)) this.underlyingOfficial.delete(id);
     }
 
-    const ancestorsWithActiveChild = new Set<string>();
-    const ancestorsWithWaitingChild = new Set<string>();
+    // R165: child roll-up consumes the very same unified six-state derivation as each child's own
+    // classification. Only roll-up-visible states are recorded on ancestors; everything is then
+    // reduced by the shared priority aggregator instead of a private bucket/priority copy.
+    //   needs_confirm (child official permission only) -> waiting escalation
+    //   running / waiting                               -> active work on the parent
+    //   error / done (incl. finished-unread attention)  -> never pull the parent
+    const childContributionsByAncestor = new Map<string, UnifiedSessionState[]>();
     for (const child of agents) {
       if (child.archivedAt || child.status === "closed" || child.background === true) continue;
       const directParentId = resolveLocalParentId(child, hostServerId);
       if (!directParentId) continue;
-      // 灵动岛特有的同机子会话聚合：基础类别同样取官方桶。
-      // needs_input=等待审批；running/waiting=仍在活动；initializing 沿用旧聚合为活动；
-      // failed/attention/done（含已读 error、完成未读、普通空闲）不拉起父目标。
-      const childBucket = officialStateBucket(child);
-      const childWaiting = childBucket === "needs_input";
-      const childActive = childWaiting || childBucket === "running" || childBucket === "waiting" || child.status === "initializing";
-      if (!childActive) continue;
+      const childUnified = deriveAgentUnifiedState(child, undefined, nowMs);
+      let contribution: UnifiedSessionState;
+      if (childUnified === "needs_confirm" || childUnified === "running" || childUnified === "waiting") {
+        contribution = childUnified;
+      } else if (childUnified === "done" && child.status === "initializing") {
+        // R42 legacy: an initializing child is still coming up and counts as active work.
+        contribution = "running";
+      } else {
+        // error, and done (a normally finished child, including official attention/unread finish),
+        // never pull up the parent. A child can never derive needs_review.
+        continue;
+      }
 
       const visited = new Set<string>([child.id]);
       let parentId: string | null = directParentId;
       while (parentId && !visited.has(parentId)) {
         visited.add(parentId);
-        ancestorsWithActiveChild.add(parentId);
-        if (childWaiting) ancestorsWithWaitingChild.add(parentId);
+        const existing = childContributionsByAncestor.get(parentId);
+        if (existing) existing.push(contribution);
+        else childContributionsByAncestor.set(parentId, [contribution]);
         const parent = byId.get(parentId);
         if (!parent) break;
         parentId = resolveLocalParentId(parent, hostServerId);
@@ -208,8 +220,9 @@ export class SessionTracker {
         this.underlyingOfficial.delete(agent.id);
         continue;
       }
-      const hasActiveChild = ancestorsWithActiveChild.has(agent.id);
-      const hasWaitingChild = ancestorsWithWaitingChild.has(agent.id);
+      const rolledUpChildState = aggregateUnifiedSessionState(childContributionsByAncestor.get(agent.id) ?? []);
+      const hasActiveChild = rolledUpChildState !== "done";
+      const hasWaitingChild = rolledUpChildState === "needs_confirm";
       const isIdleFinished = agent.status === "idle" && agent.requiresAttention === true && agent.attentionReason === "finished";
       let suppressStaleFinished = false;
       if (isIdleFinished) {

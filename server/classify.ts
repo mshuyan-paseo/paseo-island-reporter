@@ -8,6 +8,39 @@ import {
 } from "@getpaseo/protocol/agent-state-bucket";
 import { SESSION_WORKBENCH_GOAL_CONTRACT } from "../shared/session-workbench-goal-contract.generated.ts";
 import { readWorkbenchReview, type WorkbenchReview } from "./session-workbench-review.ts";
+import {
+  aggregateUnifiedSessionState,
+  deriveUnifiedSessionState,
+  isChildSessionSignals,
+  projectUnifiedStateForIsland,
+  type UnifiedSessionState,
+} from "../shared/session-state-machine.ts";
+
+// R165: the island re-exports the one shared state-machine vocabulary so callers and tests can
+// observe that both the derivation kernel and the island projection are the exact shared bindings.
+export {
+  UNIFIED_SESSION_STATE_LABELS,
+  UNIFIED_SESSION_STATE_ORDER,
+  UNIFIED_SESSION_STATE_PRIORITY,
+  aggregateUnifiedSessionState,
+  assertUnifiedSessionState,
+  compareUnifiedSessionState,
+  deriveUnifiedSessionState,
+  hasEffectiveWorkbenchConfirmation,
+  isActiveUnifiedSessionState,
+  isChildSessionSignals,
+  projectUnifiedStateForIsland,
+  resolveUnifiedSessionState,
+  unifiedSessionStatePriority,
+} from "../shared/session-state-machine.ts";
+export type {
+  ChildSessionSignals,
+  IslandProjectionOptions,
+  OfficialAgentStateBucket,
+  UnifiedIslandState,
+  UnifiedSessionState,
+  UnifiedSessionStateInput,
+} from "../shared/session-state-machine.ts";
 
 export {
   SESSION_WORKBENCH_CHOICES_METADATA_KEY,
@@ -25,11 +58,16 @@ export {
 export type { WorkbenchReview, WorkbenchReviewSource } from "./session-workbench-review.ts";
 
 /**
- * R64：会话基础状态只调用 Paseo 官方（锁定 SDK 0.22.4）deriveAgentStateBucket。
- * 本文件不再自行实现“谁优先、什么算未读错误、什么算等待”。官方桶到灵动岛
- * 基础显示的映射集中在 OFFICIAL_BUCKET_TO_ISLAND；映射后的灵动岛特有覆盖
- * （统一待查看 review、目标模式拦截、同机子会话聚合）在 classifyState 后段处理，
- * 不改变官方桶本身。
+ * R165：本文件不再自写六档状态优先级或灵动岛映射，整条判定链只有一套共享内核：
+ *   Paseo 官方 deriveAgentStateBucket（锁定 SDK 0.22.4）
+ *     -> shared/session-state-machine.ts deriveUnifiedSessionState（六档统一状态）
+ *     -> projectUnifiedStateForIsland（灵动岛四态投影）。
+ * 灵动岛仍保留三个自身特有的适配层，均在共享推导/投影之上，不复制优先级：
+ *   1. 同机子会话向主会话祖先的聚合（用共享 aggregateUnifiedSessionState 合并优先级）；
+ *   2. R57/R64 活跃未停滞目标模式的绿灯保活（共享投影的 completed 占位在灵动岛旧契约中
+ *      渲染为持续 running 绿灯，绝不产生中间完成告警）；
+ *   3. R129 子会话刚结束到主会话苏醒间隙的陈旧完成抑制。
+ * 官方桶本身从不改写；HA v13 文案/热重载与四英文线协议零变化。
  */
 
 /** 与官方 getAgentWaitingOn 同一实现（保留导出供子会话聚合复用）。 */
@@ -47,22 +85,31 @@ function normalizedBackgroundWork(agent: AgentLike): AgentStateBucketInput["back
 }
 
 /**
- * 官方状态 → 灵动岛基础显示的唯一映射表。
- * - needs_input：主会话待审批/权限 → 岛上“待查看”（沿用既有 waiting 告警）。
- * - failed：仅未读 error（requiresAttention=true 且 reason=error）→ “出错”。
- * - running：正在运行回合 → “运行中”。
- * - waiting：等待子会话/后台工作 → 灵动岛没有单独的等待类别，沿用“运行中”占位。
- * - attention：需要查看的完成/其它注意力 → “已完成”。
- * - done：已读、关闭、初始化等非活跃 → 不上岛（目标模式活跃时由后段保留绿灯）。
+ * 官方状态 → 灵动岛基础显示的唯一映射表（R64 导出兼容）。R165 起它不再是第二份手写规则，
+ * 而是由共享六档内核逐桶实时求值：主会话无 QA 待确认时
+ * needs_input→needs_confirm→waiting、failed→error、running→running、waiting→waiting→running、
+ * attention→needs_review→completed、done→done→null。结果与历史锁定映射逐键一致。
  */
-export const OFFICIAL_BUCKET_TO_ISLAND: Readonly<Record<WorkspaceStateBucket, IslandState | null>> = Object.freeze({
-  needs_input: "waiting",
-  failed: "error",
-  running: "running",
-  waiting: "running",
-  attention: "completed",
-  done: null,
-});
+const OFFICIAL_BUCKETS: readonly WorkspaceStateBucket[] = [
+  "needs_input",
+  "failed",
+  "running",
+  "waiting",
+  "attention",
+  "done",
+];
+export const OFFICIAL_BUCKET_TO_ISLAND: Readonly<Record<WorkspaceStateBucket, IslandState | null>> = Object.freeze(
+  Object.fromEntries(
+    OFFICIAL_BUCKETS.map((bucket) => {
+      const unified = deriveUnifiedSessionState({
+        officialBucket: bucket,
+        isChild: false,
+        hasPendingWorkbenchConfirmation: false,
+      });
+      return [bucket, projectUnifiedStateForIsland(unified)] as const;
+    }),
+  ) as Record<WorkspaceStateBucket, IslandState | null>,
+);
 
 /** 把目录快照的公开字段投影成官方函数入参；缺失的旧宿主字段按官方兼容值处理。 */
 export function officialStateInput(agent: AgentLike): AgentStateBucketInput {
@@ -220,42 +267,77 @@ export interface ClassifyContext {
   review?: WorkbenchReview | null;
 }
 
-export function classifyState(agent: AgentLike, context?: ClassifyContext, now: number = Date.now()): IslandState | null {
-  // R146 (unifies R50 orange choices + R122 blue unread replies + the new session-workbench-qa v1
-  // review): ANY actionable unified review on a top-level main session is the highest island
-  // priority — orange "waiting" for both pending cards and pure-blue unread AI replies — over
-  // running, waitingOn > 0, active goal green light, unread error, attention/completed and done.
-  // It shares the top priority of official needs_input and feeds the existing waiting alert path.
-  // Non-main sessions and every malformed/foreign/proxied/archived review fail closed to
-  // non-actionable inside readWorkbenchReview, so the original official-bucket / child-rollup /
-  // goal-suppression / R129 logic below applies unchanged. When the rest of this function runs,
-  // no pending/awaiting/unread state is consulted: the projection is the single authority.
+/**
+ * R165: the one agent-level bridge into the shared six-state kernel. It performs zero island
+ * projection or goal logic: official bucket (Paseo), child/background classification (shared
+ * `isChildSessionSignals`) and workbench confirmation (strict `readWorkbenchReview`) are fed to
+ * `deriveUnifiedSessionState` unchanged. Main finished-unread is `needs_review`; a child's
+ * official attention is always `done`; an actionable QA panel on a main session is `needs_confirm`
+ * and is inert for a child.
+ */
+export function deriveAgentUnifiedState(
+  agent: AgentLike,
+  context?: Pick<ClassifyContext, "review">,
+  now: number = Date.now(),
+): UnifiedSessionState {
   const review = context?.review ?? readWorkbenchReview(agent, now);
-  if (review.actionable) return "waiting";
-  const bucket = officialStateBucket(agent);
-  const base = OFFICIAL_BUCKET_TO_ISLAND[bucket];
-  // 1) 官方最高的两类（待审批、未读错误）以及无活跃基础态直接决定；
-  //    目标胶囊/子会话聚合不得把待审批或未读错误压成其它状态。
-  if (bucket === "needs_input" || bucket === "failed") return base;
-  // 2) 本机非后台子会话的既有聚合仍是灵动岛特有层：等待审批优先于父自身运行/完成，
-  //    但不高于父自身 needs_input/failed（上面已返回）。
-  if (context?.hasWaitingChild === true) return "waiting";
-  if (bucket === "running" || bucket === "waiting") return "running";
-  if (context?.hasActiveChild === true) return "running";
-  if (bucket === "attention") {
-    // 3) 目标胶囊活跃未停时，中间 finished 提醒转为持续运行；暂停/停止/受阻释放 completed。
-    if (agent.status === "idle") {
-      const activeGoal = readActiveUnstalledGoal(agent, now);
-      if (activeGoal) return "running";
-    }
-    if (context?.suppressStaleFinished === true) return null;
-    return "completed";
+  return deriveUnifiedSessionState({
+    officialBucket: officialStateBucket(agent),
+    isChild: isChildSessionSignals(agent),
+    hasPendingWorkbenchConfirmation: review.actionable === true,
+  });
+}
+
+/** Alias reading naturally as "resolve the unified state of an agent". */
+export const deriveUnifiedStateForAgent = deriveAgentUnifiedState;
+
+export function classifyState(agent: AgentLike, context?: ClassifyContext, now: number = Date.now()): IslandState | null {
+  // One review sample (R146: R50 orange choices + R122 blue replies + session-workbench-qa v1)
+  // feeds the shared kernel. Actionable QA on a main session derives needs_confirm (orange
+  // waiting) above every official bucket; malformed/foreign/proxied/archived/child signals fail
+  // closed inside readWorkbenchReview and `deriveUnifiedSessionState` itself makes QA inert for
+  // every child/background subtask.
+  const review = context?.review ?? readWorkbenchReview(agent, now);
+  const isChild = isChildSessionSignals(agent);
+  const ownState = deriveUnifiedSessionState({
+    officialBucket: officialStateBucket(agent),
+    isChild,
+    hasPendingWorkbenchConfirmation: review.actionable === true,
+  });
+
+  // A child/background subtask is never projected as an island session: normally finished children
+  // derive `done` (never `needs_review`) and leave the island. Only a real official permission
+  // request (needs_input -> needs_confirm) may project a child as waiting; children never inherit
+  // the main-session goal keepalive.
+  if (isChild) return projectUnifiedStateForIsland(ownState);
+
+  // R42 same-host child roll-up expressed through the shared priority aggregator. A waiting child
+  // (official needs_input -> needs_confirm) outranks running/waiting/needs_review/done on the
+  // parent; any other active child contributes `running`. Finished/error children only contribute
+  // done/are excluded, so they can never tint the parent. The parent's own unread official error
+  // stays above a waiting child (locked R42 precedence).
+  const childContribution: UnifiedSessionState =
+    context?.hasWaitingChild === true ? "needs_confirm" : context?.hasActiveChild === true ? "running" : "done";
+  const effectiveState = ownState === "error" ? ownState : aggregateUnifiedSessionState([ownState, childContribution]);
+
+  // R57/R64 goal keepalive: the time-aware `readActiveUnstalledGoal` remains the single authority
+  // for whether a live, unarchived, unstalled goal exists. Only the two weak terminal states can
+  // be held: finished-unread `needs_review` (any live goal object, matching the historical R73-B
+  // suppression of intermediate finished rounds) and already-read `done` (only when the goal still
+  // has a running/waiting/resuming loop). Drafts and paused/stopped/obstructed/stale goals release.
+  let goalActive = false;
+  if (effectiveState === "needs_review" && agent.status === "idle") {
+    goalActive = readActiveUnstalledGoal(agent, now) !== null;
+  } else if (effectiveState === "done" && agent.status === "idle") {
+    goalActive = readActiveUnstalledGoal(agent, now)?.loopState != null;
   }
-  // 4) 官方 done：普通已读/已关闭/initializing 不上岛；唯一例外是活跃目标循环的绿灯占位。
-  //    已读 error 的 status=error 不复活；仅 idle 历史目标才沿用旧的 running 胶囊。
-  if (bucket === "done" && agent.status === "idle") {
-    const activeGoal = readActiveUnstalledGoal(agent, now);
-    if (activeGoal?.loopState) return "running";
-  }
-  return null;
+
+  // Every remaining island state is the shared projection, unchanged.
+  const projected = projectUnifiedStateForIsland(effectiveState, { goalActive });
+  if (goalActive && projected === "completed") return "running"; // island legacy green running light: no completion alert during a live goal
+  if (projected === null) return null;
+  // R129: a stale pre-dispatch finished reminder exposed after the child ended is hidden until the
+  // main genuinely wakes and finishes again. An active goal already returned above.
+  if (effectiveState === "needs_review" && context?.suppressStaleFinished === true) return null;
+  return projected;
 }

@@ -11,6 +11,12 @@ export interface AgentLike {
   status?: string | null;
   labels?: Record<string, string> | null;
   parentAgentId?: string | null;
+  /**
+   * R165: additional parent pointers recognised by the shared child-session predicate (sidebar ref
+   * objects or direct pointer strings, and the nested `parent.id` form). Optional defensive fields.
+   */
+  parentAgent?: unknown;
+  parent?: unknown;
   background?: boolean | null;
   archivedAt?: string | null;
   requiresAttention?: boolean | null;
