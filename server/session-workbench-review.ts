@@ -557,13 +557,13 @@ function sameReviewProjection(a: ParsedQaReview, b: ParsedQaReview): boolean {
 }
 
 /* ---------------------------------------------------------------------------------------------
- * R146 r5 R4-01: 64 KiB UTF-8 byte guard over a sanitized descriptor-only copy.
+ * R146 r5 R4-01 + r6 R5-01: 64 KiB UTF-8 byte guard over a sanitized descriptor-only copy.
  *
- * NEVER call JSON.stringify on the raw document: it would execute own getters/toJSON traps and
- * break F1. After every schema/descriptor check above has passed, materialize a brand-new pure
- * JSON value using only own data-property descriptors. A cumulative UTF-8 lower-bound budget
- * rejects huge strings/structures during that walk before they can be copied. The final exact
- * byte count is then measured with Buffer.byteLength(JSON.stringify(cleanDoc), "utf8").
+ * NEVER use the native JSON serializer on raw or clean data: it executes own getters and inherited
+ * `*.prototype.toJSON` accessors (F1/R5-01). After every schema/descriptor check above has passed,
+ * materialize a brand-new pure value using only own data-property descriptors. A cumulative UTF-8
+ * lower-bound budget rejects huge strings/structures during that walk before they can be copied.
+ * The final exact byte count is computed by our own RFC 8259 measurer below (no native serializer).
  * ------------------------------------------------------------------------------------------- */
 
 type CleanJsonValue = string | number | boolean | null | CleanJsonValue[] | { [key: string]: CleanJsonValue };
@@ -587,7 +587,7 @@ function chargeAsciiToken(budget: Utf8ByteBudget, token: string): boolean {
 /**
  * Charges a JSON string body's raw UTF-8 bytes. Standard JSON encoding never uses fewer bytes
  * than the raw UTF-8 body (quotes/escapes only add), so this is a safe lower bound for early
- * rejection; final exact size still uses the serialized clean copy.
+ * rejection; the exact measurer below performs the final boundary check.
  */
 function chargeStringBody(budget: Utf8ByteBudget, value: string): boolean {
   const bytes = Buffer.byteLength(value, "utf8");
@@ -654,16 +654,102 @@ function materializeCleanJson(value: unknown, budget: Utf8ByteBudget): CleanJson
 }
 
 /**
- * Exact standard-JSON UTF-8 byte guard. `cleanDoc` contains only fresh arrays/plain objects and
- * primitive values derived from validated own data descriptors, so JSON.stringify cannot run any
- * user code. 65536 bytes is accepted; anything greater fails the whole document closed.
+ * R146 r6 R5-01: pure RFC 8259 JSON UTF-8 byte measurer, completely independent of the native
+ * serializer and every prototype. It walks only own data-property descriptors (never reads
+ * `.toJSON`, getters, `toJSON` methods or inherited members), counts `{ } [ ] : ,`, keywords,
+ * finite number text, and JSON string escapes exactly (`\"`, `\\`, `\b\f\n\r\t`, `\u00XX`, lone
+ * surrogates as `\uXXXX`, UTF-8 widths 1/2/3/4 for valid scalar sequences). Returns the exact
+ * byte count when it is <= maxBytes and `null` immediately once the running total exceeds it.
+ */
+export function measureExactJsonUtf8Bytes(value: unknown, maxBytes: number): number | null {
+  if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes < 0) return null;
+  let bytes = 0;
+  const add = (count: number): boolean => {
+    if (count < 0 || count > maxBytes - bytes) {
+      bytes = maxBytes + 1;
+      return false;
+    }
+    bytes += count;
+    return true;
+  };
+  const addAscii = (token: string): boolean => add(token.length);
+  const addJsonString = (text: string): boolean => {
+    if (!add(1)) return false; // opening quote
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      let width: number;
+      if (code === 0x22 || code === 0x5c) {
+        width = 2; // \" or \\
+      } else if (code === 0x08 || code === 0x0c || code === 0x0a || code === 0x0d || code === 0x09) {
+        width = 2; // \b \f \n \r \t
+      } else if (code < 0x20) {
+        width = 6; // \u00xx
+      } else if (code < 0x80) {
+        width = 1; // printable ASCII (including DEL, solidus and single quote: never escaped)
+      } else if (code < 0x800) {
+        width = 2; // UTF-8 2-byte scalar
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          width = 4; // valid surrogate pair => one 4-byte UTF-8 scalar
+          index += 1;
+        } else {
+          width = 6; // lone high surrogate => well-formed \udXXX escape
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        width = 6; // lone low surrogate => \udXXX escape
+      } else {
+        width = 3; // remaining BMP scalar, including literal U+2028/U+2029 (not escaped by JSON)
+      }
+      if (!add(width)) return false;
+    }
+    return add(1); // closing quote
+  };
+  const visit = (node: unknown): boolean => {
+    if (node === null) return addAscii("null");
+    if (typeof node === "string") return addJsonString(node);
+    if (typeof node === "number") {
+      if (!Number.isFinite(node)) return false;
+      return addAscii(String(node));
+    }
+    if (typeof node === "boolean") return addAscii(node ? "true" : "false");
+    if (typeof node !== "object") return false;
+    if (Array.isArray(node)) {
+      if (!add(1)) return false; // [
+      for (let index = 0; index < node.length; index += 1) {
+        if (index > 0 && !add(1)) return false; // ,
+        const desc = Object.getOwnPropertyDescriptor(node, String(index));
+        if (!desc || !("value" in desc) || desc.enumerable !== true) return false;
+        if (!visit(desc.value)) return false;
+      }
+      return add(1); // ]
+    }
+    if (!isPlainRecord(node)) return false;
+    if (!add(1)) return false; // {
+    let first = true;
+    for (const key of Reflect.ownKeys(node)) {
+      if (typeof key === "symbol") return false;
+      const desc = Object.getOwnPropertyDescriptor(node, key);
+      if (!desc || !("value" in desc) || desc.enumerable !== true) return false;
+      if (!first && !add(1)) return false; // ,
+      first = false;
+      if (!addJsonString(key) || !add(1)) return false; // "key":
+      if (!visit(desc.value)) return false;
+    }
+    return add(1); // }
+  };
+  return visit(value) ? bytes : null;
+}
+
+/**
+ * Exact 64 KiB UTF-8 budget guard over the sanitized pure copy. 65536 bytes is accepted; anything
+ * greater fails the whole document closed. No native serializer / prototype method is consulted.
  */
 function cleanDocFitsUtf8Budget(rawValidated: UnknownRecord): boolean {
   const budget: Utf8ByteBudget = { used: 0, limit: MAX_QA_DOC_BYTES };
   const cleanDoc = materializeCleanJson(rawValidated, budget);
   if (cleanDoc === CLEAN_COPY_FAILED) return false;
-  const serialized = JSON.stringify(cleanDoc);
-  return typeof serialized === "string" && Buffer.byteLength(serialized, "utf8") <= MAX_QA_DOC_BYTES;
+  return measureExactJsonUtf8Bytes(cleanDoc, MAX_QA_DOC_BYTES) !== null;
 }
 
 function parseQaDocument(raw: unknown): ParsedQaEnvelope | null {
