@@ -754,3 +754,192 @@ test('R146 review: only top-level main sessions participate; children, backgroun
   assert.equal(classify.classifyState(parent, { hasActiveChild: true, hasWaitingChild: false }, NOW), 'running');
   assertInvalid(readWorkbenchReview(child, NOW), 'child');
 });
+
+test('R146 review r2 F1: plain-record guard never touches live constructor/isPrototypeOf and rejects forged custom prototypes', async () => {
+  const { readWorkbenchReview } = await loadReview();
+  const running = mainAgent({ status: 'running' });
+  const valid = () => makeQaDoc({ alertRevision: 4, updatedAt: NOW, topics: [orangeTopic('qa-1', NOW + 5000)] });
+
+  // An own `constructor` getter on an otherwise valid plain doc must never be invoked by the guard.
+  let ownGetterCalls = 0;
+  const ownGetterDoc = clone(valid());
+  Object.defineProperty(ownGetterDoc, 'constructor', {
+    enumerable: true,
+    configurable: true,
+    get() { ownGetterCalls += 1; return Object; },
+  });
+  let review;
+  assert.doesNotThrow(() => { review = readWorkbenchReview(withQa(running, ownGetterDoc), NOW); });
+  assert.equal(ownGetterCalls, 0, 'isPlainRecord must never read a live .constructor property');
+  assertInvalid(review, 'doc with own constructor getter');
+
+  // A constructor getter on a custom prototype is likewise never touched, and the doc is rejected.
+  let protoGetterCalls = 0;
+  const protoWithGetter = {
+    get constructor() { protoGetterCalls += 1; return Object; },
+  };
+  const protoGetterDoc = Object.assign(Object.create(protoWithGetter), clone(valid()));
+  assert.doesNotThrow(() => { review = readWorkbenchReview(withQa(running, protoGetterDoc), NOW); });
+  assert.equal(protoGetterCalls, 0, 'isPlainRecord must use Object.getPrototypeOf only, never invoke a prototype constructor getter');
+  assertInvalid(review, 'doc with prototype constructor getter');
+
+  // A forged custom prototype advertising Object as its non-enumerable constructor used to pass
+  // the old .constructor + isPrototypeOf check. Proto must be exactly Object.prototype or null.
+  const forgedProto = Object.defineProperty({}, 'constructor', { value: Object, enumerable: false, writable: true, configurable: true });
+  const forgedDoc = Object.assign(Object.create(forgedProto), clone(valid()));
+  const forgedAgent = withQa(running, forgedDoc);
+  assertInvalid(readWorkbenchReview(forgedAgent, NOW), 'forged custom-prototype doc');
+  assert.equal(classify.classifyState(forgedAgent, undefined, NOW), 'running', 'forged custom-prototype doc never elevates');
+
+  // Null-prototype plain records remain legal at every level of the strict contract.
+  const nullDoc = Object.assign(Object.create(null), clone(valid()));
+  const nullReview = Object.assign(Object.create(null), clone(nullDoc.review));
+  nullReview.items = [Object.assign(Object.create(null), clone(nullDoc.review.items[0]))];
+  nullDoc.review = nullReview;
+  const nullTopic = Object.assign(Object.create(null), clone(nullDoc.topics['qa-1']));
+  nullDoc.topics = Object.assign(Object.create(null), { 'qa-1': nullTopic });
+  const positive = readWorkbenchReview(withQa(running, nullDoc), NOW);
+  assert.equal(positive.source, 'qa-v1');
+  assert.equal(positive.actionable, true);
+  assertCounts(positive, { pendingCount: 1, unreadCount: 0, actionableCount: 1, earliestExpiresAt: NOW + 5000 });
+});
+
+test('R146 review r2 F1: non-plain metadata fails closed without legacy fallback while null-prototype metadata stays supported', async () => {
+  const { readWorkbenchReview } = await loadReview();
+  const running = mainAgent({ status: 'running' });
+  const legacy = { [CHOICES_KEY]: legacyChoicesDoc(), [QA_ANSWERS_KEY]: legacyAnswersDoc() };
+
+  // Custom prototype that forges a non-enumerable constructor === Object: the old guard would
+  // accept it and the legacy keys would light waiting. Metadata itself must now be strict plain.
+  const forgedProto = Object.defineProperty({}, 'constructor', { value: Object, enumerable: false, writable: true, configurable: true });
+  const customMeta = Object.assign(Object.create(forgedProto), legacy);
+  const customAgent = { ...running, metadata: customMeta };
+  let review = readWorkbenchReview(customAgent, NOW);
+  assertInvalid(review, 'custom-prototype metadata');
+  assert.equal(review.source, 'invalid');
+  assert.equal(classify.classifyState(customAgent, undefined, NOW), 'running', 'custom-prototype metadata never falls back to legacy orange/unread');
+
+  class MetadataBag {
+    constructor() { Object.assign(this, legacy); }
+  }
+  const classAgent = { ...running, metadata: new MetadataBag() };
+  review = readWorkbenchReview(classAgent, NOW);
+  assertInvalid(review, 'class-instance metadata');
+  assert.equal(review.source, 'invalid');
+  assert.equal(classify.classifyState(classAgent, undefined, NOW), 'running', 'class-instance metadata never falls back to legacy');
+
+  // Date/Map/Set/RegExp and other exotic objects are not plain JSON metadata either.
+  for (const exotic of [new Date(NOW), new Map(Object.entries(legacy)), new Set(), /r146/]) {
+    const agent = { ...running, metadata: exotic };
+    assertInvalid(readWorkbenchReview(agent, NOW), `exotic metadata ${exotic.constructor.name}`);
+    assert.equal(classify.classifyState(agent, undefined, NOW), 'running');
+  }
+
+  // Positive: a null-prototype metadata bag with only legacy keys is still an ordinary JSON-like
+  // record and keeps the absent-only legacy fallback working.
+  const nullMeta = Object.assign(Object.create(null), legacy);
+  const legacyReview = readWorkbenchReview({ ...running, metadata: nullMeta }, NOW);
+  assert.equal(legacyReview.source, 'legacy');
+  assert.equal(legacyReview.actionable, true);
+  assertCounts(legacyReview, { pendingCount: 1, unreadCount: 1, actionableCount: 2, earliestExpiresAt: NOW + 5000 });
+});
+
+test('R146 review r2 F1: an inherited new QA key on the prototype chain is authoritative invalid and never falls back to legacy', async () => {
+  const { readWorkbenchReview } = await loadReview();
+  const running = mainAgent({ status: 'running' });
+  const valid = makeQaDoc({ alertRevision: 3, updatedAt: NOW, topics: [orangeTopic('qa-1', NOW + 5000)] });
+  const legacy = { [CHOICES_KEY]: legacyChoicesDoc(), [QA_ANSWERS_KEY]: legacyAnswersDoc() };
+  const previous = Object.getOwnPropertyDescriptor(Object.prototype, QA_KEY);
+  try {
+    Object.defineProperty(Object.prototype, QA_KEY, { value: valid, writable: true, configurable: true, enumerable: false });
+    const metadata = { ...legacy };
+    assert.equal(Object.hasOwn(metadata, QA_KEY), false, 'fixture: the new key is inherited, not own');
+    assert.equal(QA_KEY in metadata, true, 'fixture: the inherited key is visible to the in operator');
+    const agent = { ...running, metadata };
+    const review = readWorkbenchReview(agent, NOW);
+    assertInvalid(review, 'inherited new QA key');
+    assert.equal(review.source, 'invalid');
+    assert.equal(classify.classifyState(agent, undefined, NOW), 'running', 'inherited new key blocks legacy fallback even when the inherited value is a valid doc');
+  } finally {
+    if (previous) Object.defineProperty(Object.prototype, QA_KEY, previous);
+    else delete Object.prototype[QA_KEY];
+  }
+});
+
+test('R146 review r2 F2: inherited enumerable unknown keys on review items arrays and topics records fail closed', async () => {
+  const { readWorkbenchReview } = await loadReview();
+  const running = mainAgent({ status: 'running' });
+  const valid = () => makeQaDoc({ alertRevision: 2, updatedAt: NOW, topics: [orangeTopic('qa-1', NOW + 5000)] });
+
+  // Array whose own prototype chain contributes an enumerable non-index property. It is still a
+  // dense ordinary (non-Proxy) array, so only a for...in inherited-key check can reject it.
+  const arrayProto = Object.create(Array.prototype);
+  Object.defineProperty(arrayProto, 'r146InheritedOnItems', { value: true, enumerable: true, writable: true, configurable: true });
+  const pollutedItemsDoc = valid();
+  const pollutedItems = Object.setPrototypeOf([...pollutedItemsDoc.review.items], arrayProto);
+  assert.equal(Array.isArray(pollutedItems), true);
+  pollutedItemsDoc.review.items = pollutedItems;
+  const pollutedItemsAgent = withQa(running, pollutedItemsDoc);
+  assertInvalid(readWorkbenchReview(pollutedItemsAgent, NOW), 'items array with inherited enumerable unknown key');
+  assert.equal(classify.classifyState(pollutedItemsAgent, undefined, NOW), 'running', 'polluted items array never elevates');
+
+  // Topics record inheriting an enumerable unknown key from its prototype chain (the prototype
+  // also forges a non-enumerable constructor === Object so the old guard would accept it).
+  const forgedProto = Object.defineProperty({}, 'constructor', { value: Object, enumerable: false, writable: true, configurable: true });
+  Object.defineProperty(forgedProto, 'r146InheritedOnTopics', { value: true, enumerable: true, writable: true, configurable: true });
+  const pollutedTopicsDoc = valid();
+  pollutedTopicsDoc.topics = Object.assign(Object.create(forgedProto), pollutedTopicsDoc.topics);
+  const pollutedTopicsAgent = withQa(running, pollutedTopicsDoc);
+  assertInvalid(readWorkbenchReview(pollutedTopicsAgent, NOW), 'topics record with inherited enumerable unknown key');
+  assert.equal(classify.classifyState(pollutedTopicsAgent, undefined, NOW), 'running', 'polluted topics record never elevates');
+});
+
+test('R146 review r2 F2: inherited enumerable unknown keys on document, review, item, topic and legacy records/arrays are rejected', async () => {
+  const { readWorkbenchReview } = await loadReview();
+  const running = mainAgent({ status: 'running' });
+  const valid = () => makeQaDoc({ alertRevision: 2, updatedAt: NOW, topics: [orangeTopic('qa-1', NOW + 5000)] });
+  const forgedProtoWith = (key) => {
+    const proto = Object.defineProperty({}, 'constructor', { value: Object, enumerable: false, writable: true, configurable: true });
+    Object.defineProperty(proto, key, { value: true, enumerable: true, writable: true, configurable: true });
+    return proto;
+  };
+  const inheritedGuard = (label, buildDoc) => {
+    const doc = valid();
+    const result = buildDoc(doc);
+    const agent = withQa(running, result ?? doc);
+    assertInvalid(readWorkbenchReview(agent, NOW), label);
+    assert.equal(classify.classifyState(agent, undefined, NOW), 'running', `${label} never elevates`);
+  };
+  inheritedGuard('document top inherited enumerable unknown', (d) => Object.assign(Object.create(forgedProtoWith('r146InheritedTop')), d));
+  inheritedGuard('review object inherited enumerable unknown', (d) => { d.review = Object.assign(Object.create(forgedProtoWith('r146InheritedReview')), d.review); });
+  inheritedGuard('review item inherited enumerable unknown', (d) => {
+    d.review.items[0] = Object.assign(Object.create(forgedProtoWith('r146InheritedItem')), d.review.items[0]);
+  });
+  inheritedGuard('topic object inherited enumerable unknown', (d) => {
+    d.topics['qa-1'] = Object.assign(Object.create(forgedProtoWith('r146InheritedTopic')), d.topics['qa-1']);
+  });
+  inheritedGuard('awaiting object inherited enumerable unknown', (d) => {
+    d.topics['qa-1'].awaiting = Object.assign(Object.create(forgedProtoWith('r146InheritedAwaiting')), d.topics['qa-1'].awaiting);
+  });
+
+  // Legacy R122 items record used to be scanned only via Reflect.ownKeys: an inherited enumerable
+  // unknown key on its prototype chain must reject the whole legacy document.
+  const legacy = legacyAnswersDoc();
+  legacy.items = Object.assign(Object.create(forgedProtoWith('r146InheritedLegacyItems')), clone(legacy.items));
+  const legacyAgent = withMeta(running, { [QA_ANSWERS_KEY]: legacy });
+  assertInvalid(readWorkbenchReview(legacyAgent, NOW), 'legacy answers items inherited enumerable unknown');
+  assert.equal(classify.classifyState(legacyAgent, undefined, NOW), 'running');
+
+  // Legacy R122 order is an ordinary array checked by the same strict array reader: inherited
+  // enumerable unknown properties on its prototype chain are rejected too.
+  const legacyOrder = legacyAnswersDoc();
+  const orderArray = Object.setPrototypeOf([...legacyOrder.order], (() => {
+    const proto = Object.create(Array.prototype);
+    Object.defineProperty(proto, 'r146InheritedLegacyOrder', { value: true, enumerable: true, writable: true, configurable: true });
+    return proto;
+  })());
+  legacyOrder.order = orderArray;
+  const legacyOrderAgent = withMeta(running, { [QA_ANSWERS_KEY]: legacyOrder });
+  assertInvalid(readWorkbenchReview(legacyOrderAgent, NOW), 'legacy answers order array inherited enumerable unknown');
+  assert.equal(classify.classifyState(legacyOrderAgent, undefined, NOW), 'running');
+});

@@ -174,6 +174,15 @@ export function createReporter(deps: ReporterDeps) {
   let activeAlertToken = "";
   let confirmedAlertToken = "";
   const pendingAlertSources = new Map<string, IslandState>();
+  /**
+   * R146 r2 F5: per-agent review generation behind an unconfirmed same-state `reviewAlerts` token.
+   * Such a token stays pending only while the unified review is still a valid actionable qa-v1
+   * document at the same or a newer generation. Once QA is read/cleared/submitted/expired,
+   * archived, removed or corrupted, the source is withdrawn even if official needs_input keeps the
+   * visible state `"waiting"`, and activeAlertToken rolls back to the last confirmed token so a
+   * backoff retry can never deliver a stale QA vibration late.
+   */
+  const pendingReviewAlertRevisions = new Map<string, number>();
   // Single-flight: at most one snapshot POST in flight. A change arriving mid-flight only marks
   // dirty and is re-sent right after the current POST settles, so a later snapshot can never
   // overtake an earlier one (no out-of-order overwrite).
@@ -250,12 +259,36 @@ export function createReporter(deps: ReporterDeps) {
   }
 
   // Drop pending alert sources whose session no longer sits in the recorded target state (viewed
-  // or recovered). When none remain, roll the active token back to the last confirmed one so a
-  // late retry after a failed alert never re-vibrates for an already-read/recovered session.
-  function prunePendingAlerts(): void {
+  // or recovered), or whose same-state QA review increment no longer exists as an unconfirmed
+  // actionable generation at `atNow`. When none remain, roll the active token back to the last
+  // confirmed one so a late retry after a failed alert never re-vibrates for already-cleared work.
+  function prunePendingAlerts(atNow: number): void {
+    const dropSource = (id: string): void => {
+      pendingAlertSources.delete(id);
+      pendingReviewAlertRevisions.delete(id);
+    };
     for (const [id, state] of [...pendingAlertSources]) {
       const session = currentSessions.find((s) => s.id === id);
-      if (!session || session.state !== state) pendingAlertSources.delete(id);
+      if (!session || session.state !== state) {
+        dropSource(id);
+        continue;
+      }
+      const expectedReviewRevision = pendingReviewAlertRevisions.get(id);
+      if (expectedReviewRevision === undefined) continue;
+      const agent = agents.get(id);
+      let reviewStillActionable = false;
+      if (agent) {
+        try {
+          const review = readWorkbenchReview(agent, atNow);
+          reviewStillActionable = review.source === "qa-v1"
+            && review.actionable
+            && review.alertRevision !== null
+            && review.alertRevision >= expectedReviewRevision;
+        } catch {
+          reviewStillActionable = false;
+        }
+      }
+      if (!reviewStillActionable) dropSource(id);
     }
     if (pendingAlertSources.size === 0 && activeAlertToken !== confirmedAlertToken) {
       activeAlertToken = confirmedAlertToken;
@@ -284,7 +317,10 @@ export function createReporter(deps: ReporterDeps) {
       if (sentToken) confirmedAlertToken = sentToken;
       // Only clear the sources when this success carries the newest token; an older in-flight
       // success must not wipe a newer unconfirmed token queued while it was in flight.
-      if (sentToken === activeAlertToken) pendingAlertSources.clear();
+      if (sentToken === activeAlertToken) {
+        pendingAlertSources.clear();
+        pendingReviewAlertRevisions.clear();
+      }
       if (pendingAlertSources.size === 0) activeAlertToken = confirmedAlertToken;
     }
     if (stopped || !canReport()) return;
@@ -443,13 +479,23 @@ export function createReporter(deps: ReporterDeps) {
     // agents/sources changed; an agent whose state actually changed is only in `transitions`.
     const reviewAlerts = result.reviewAlerts ?? [];
     if (result.transitions.length > 0 || reviewAlerts.length > 0) {
-      for (const t of result.transitions) pendingAlertSources.set(t.agent_id, t.to);
-      for (const alert of reviewAlerts) pendingAlertSources.set(alert.agent_id, "waiting");
+      for (const t of result.transitions) {
+        pendingAlertSources.set(t.agent_id, t.to);
+        // Latest token source for this agent is now the state transition, not an older QA refresh.
+        pendingReviewAlertRevisions.delete(t.agent_id);
+      }
+      for (const alert of reviewAlerts) {
+        pendingAlertSources.set(alert.agent_id, "waiting");
+        // R146 r2 F5: remember which QA generation this same-state waiting token represents.
+        pendingReviewAlertRevisions.set(alert.agent_id, alert.alertRevision);
+      }
       activeAlertToken = `${atNow}-${++alertSeq}`;
-      prunePendingAlerts();
+      prunePendingAlerts(atNow);
       flushImmediately();
     } else {
-      prunePendingAlerts();
+      // R146 r2 F5: always revalidate pending same-state QA sources at this reconcile sample even
+      // when nothing visibly changed (official needs_input can keep the state string "waiting").
+      prunePendingAlerts(atNow);
       if (result.changed) {
         if (immediateOnChange) flushImmediately();
         else scheduleSnapshot();

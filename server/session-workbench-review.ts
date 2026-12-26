@@ -121,15 +121,11 @@ const LEGACY_QA_ANSWER_ITEM_KEYS: ReadonlySet<string> = new Set([
 
 function isPlainRecord(value: unknown): value is UnknownRecord {
   if (typeof value !== "object" || value === null || Array.isArray(value) || types.isProxy(value)) return false;
-  // Mirrors zod@4 util.isPlainObject: accepts ordinary / null-prototype records, rejects Date, Map,
-  // Set, RegExp, class instances, arrays, typed arrays and any other exotic object.
-  const ctor = (value as { constructor?: unknown }).constructor;
-  if (ctor === undefined) return true;
-  if (typeof ctor !== "function") return true;
-  const prot = (ctor as { prototype?: unknown }).prototype;
-  if (typeof prot !== "object" || prot === null || Array.isArray(prot)) return false;
-  if (!Object.prototype.hasOwnProperty.call(prot, "isPrototypeOf")) return false;
-  return true;
+  // R146 r2 F1: never read a live `.constructor` property and never call `isPrototypeOf` (both can
+  // run hostile getters and a forged custom prototype can advertise Object as its constructor).
+  // Only the actual prototype identity is authoritative: ordinary Object.prototype or null proto.
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /** Reads an OWN data property only: missing or accessor properties both yield MISSING. */
@@ -183,6 +179,13 @@ function readStrictArray(value: unknown, maxLength: number, minLength = 0): unkn
     seen.add(index);
   }
   if (seen.size !== length) return null;
+  // R146 r2 F2: `for...in` walks own dense indices plus inherited enumerable properties. Any
+  // inherited enumerable key that is not one of this array's own canonical indices is unknown and
+  // rejects the whole array (Array.prototype / Object.prototype pollution included).
+  for (const key in value) {
+    const index = Number(key);
+    if (!Number.isSafeInteger(index) || index < 0 || index >= length || String(index) !== key) return null;
+  }
   return out;
 }
 
@@ -388,6 +391,11 @@ function isValidQaTopicsRecord(raw: unknown): boolean {
     else settled += 1;
     if (total > MAX_QA_TOPICS || active > MAX_QA_ACTIVE_TOPICS || settled > MAX_QA_SETTLED_TOPICS) return false;
   }
+  // R146 r2 F2: reject inherited enumerable unknown keys on the topics record as well (own keys
+  // were already checked above). `for...in` observes own + inherited enumerable string keys.
+  for (const key in raw) {
+    if (!Object.hasOwn(raw, key)) return false;
+  }
   return true;
 }
 
@@ -480,6 +488,10 @@ function parseLegacyQaAnswers(raw: unknown, expectedAgentId: string): { unreadCo
     if (item === null || item.answerId !== key) return null;
     items.set(key, item);
   }
+  // R146 r2 F2: legacy R122 items record also rejects inherited enumerable unknown keys.
+  for (const key in itemsRaw) {
+    if (!Object.hasOwn(itemsRaw, key)) return null;
+  }
   if (!hasOnlyAllowedKeys(raw, LEGACY_QA_ANSWERS_KEYS)) return null;
   const seen = new Set<string>();
   for (const id of order) {
@@ -567,13 +579,17 @@ export function readWorkbenchReview(agent: AgentLike | null | undefined, now: nu
     if (metadataDesc && !("value" in metadataDesc)) return emptyReview("invalid");
     const metadata: unknown = metadataDesc ? metadataDesc.value : (agent as { metadata?: unknown }).metadata;
     if (metadata === undefined || metadata === null) return emptyReview("legacy");
-    if (types.isProxy(metadata)) return emptyReview("invalid");
-    if (typeof metadata !== "object" || Array.isArray(metadata)) return emptyReview("invalid");
+    // R146 r2 F1: metadata itself must be a strict ordinary JSON-like record (Object.prototype or
+    // null prototype, never a Proxy/array/custom prototype/class instance/exotic object). Anything
+    // else fails closed before any key lookup or legacy fallback.
+    if (!isPlainRecord(metadata)) return emptyReview("invalid");
 
-    const qaDesc = Object.getOwnPropertyDescriptor(metadata, SESSION_WORKBENCH_QA_METADATA_KEY);
-    if (qaDesc) {
-      // OWN new key present (even explicit null/undefined/accessor): the new contract is the only authority.
-      if (!("value" in qaDesc)) return emptyReview("invalid");
+    // R146 r2 F1: the `in` operator sees own AND inherited keys. A new QA key inherited through
+    // the prototype chain is still authoritative presence: never fall back to legacy. Only an own
+    // data property is trusted; inherited/accessor values fail closed as invalid.
+    if (SESSION_WORKBENCH_QA_METADATA_KEY in metadata) {
+      const qaDesc = Object.getOwnPropertyDescriptor(metadata, SESSION_WORKBENCH_QA_METADATA_KEY);
+      if (!qaDesc || !("value" in qaDesc)) return emptyReview("invalid");
       const parsed = parseQaDocument(qaDesc.value);
       if (parsed === null) return emptyReview("invalid");
       const agentId = agent.id;

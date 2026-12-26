@@ -109,7 +109,19 @@ function harness(initialAgents, options = {}) {
     log: (message) => logs.push(message),
     connect: async () => daemon,
     fetchImpl: async (url, init) => {
-      calls.push({ url, body: JSON.parse(init.body) });
+      const call = { url, body: JSON.parse(init.body) };
+      calls.push(call);
+      const respond = options.respond;
+      if (typeof respond === 'function') {
+        const result = await respond(call, calls.length - 1);
+        if (result) {
+          call.ok = result.ok;
+          call.status = result.status;
+          return result;
+        }
+      }
+      call.ok = true;
+      call.status = 200;
       return { ok: true, status: 200 };
     },
     timers,
@@ -379,7 +391,7 @@ test('R146 alerts: reading a waiting review restores the official running state 
   assert.equal(h.timers.pendingTimeouts(), 0);
 });
 
-test('R146 alerts: actionable=false and a removed QA key reset the generation so a fresh document alerts again while already waiting', async () => {
+test('R146 alerts F4: confirmed generation high-water is never lowered by stale non-actionable/actionable snapshots or key removal', async () => {
   const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
   const h = harness([officialWaiting]);
   try {
@@ -391,51 +403,64 @@ test('R146 alerts: actionable=false and a removed QA key reset the generation so
 
     const t1 = NOW + 1000;
     h.setNow(t1);
-    const rev7 = makeQaDoc({ alertRevision: 7, updatedAt: t1, topics: [orangeTopic('qa-1', t1 + 8000, { updatedAt: t1 })] });
-    h.upsert(withQa(officialWaiting, rev7));
+    const rev10 = makeQaDoc({ alertRevision: 10, updatedAt: t1, topics: [orangeTopic('qa-1', t1 + 8000, { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, rev10));
     await settle();
     assert.equal(h.calls.length, 2);
     const tokenA = h.calls[1].body.attributes.alert_token;
     assert.equal(tokenA, `${t1}-1`);
+    assert.deepEqual(h.timers.pendingDelays(), [8000]);
 
-    // Read on the same generation: actionable=false resets last to the current generation (7), no alert.
+    // Confirmed rev10. An out-of-order OLDER non-actionable snapshot rev8 must not lower the
+    // high-water mark to 8 (otherwise the following older actionable rev9 would double-alert).
     const t2 = t1 + 1000;
     h.setNow(t2);
-    const readDoc = makeQaDoc({
-      alertRevision: 7,
+    const staleNonActionable8 = makeQaDoc({
+      alertRevision: 8,
       updatedAt: t2,
       topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t2, revision: 2, updatedAt: t2 })],
     });
-    h.upsert(withQa(officialWaiting, readDoc));
+    h.upsert(withQa(officialWaiting, staleNonActionable8));
     await settle();
-    assert.equal(h.calls.length, 2, 'read keeps official waiting without any extra POST');
+    assert.equal(h.calls.length, 2, 'stale non-actionable rev8 keeps official waiting without any POST');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'stale non-actionable snapshot also clears the expiry timer');
 
-    // A stale replay of the already-alerted generation is not > last (7): zero duplicate vibration.
+    // Older actionable rev9 arrives late. If rev8 had lowered last to 8 this would excite a false
+    // new QA alert; the high-water mark stays 10 so it is silent and the mark remains 10.
     const t3 = t2 + 1000;
     h.setNow(t3);
-    h.upsert(withQa(officialWaiting, rev7));
+    const staleActionable9 = makeQaDoc({ alertRevision: 9, updatedAt: t3, topics: [blueTopic('qa-1', { updatedAt: t3, revision: 3 })] });
+    h.upsert(withQa(officialWaiting, staleActionable9));
     await settle();
-    assert.equal(h.calls.length, 2, 'stale generation 7 is never replayed after being read');
-    assert.deepEqual(h.timers.pendingDelays(), [6000], 'the currently stored document still schedules its own orange expiry, but never re-vibrates');
+    assert.equal(h.calls.length, 2, 'older actionable rev9 after rev8 must not generate a fresh token');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'pure blue stale snapshot arms no expiry');
 
-    // Removing the new key entirely resets the generation to 0 (the official waiting state remains).
+    // Removing the review key is not session removal/archive: the high-water mark stays 10.
     const t4 = t3 + 1000;
     h.setNow(t4);
     h.upsert(officialWaiting);
     await settle();
     assert.equal(h.calls.length, 2, 'removing metadata keeps the already-reported official waiting state');
 
-    // A brand-new QA document restarting at alertRevision 1 must alert normally even though the
-    // visible state was waiting the whole time.
+    // A replacement document restarting at rev1 is below the retained high-water mark: silent.
     const t5 = t4 + 1000;
     h.setNow(t5);
     const fresh = makeQaDoc({ alertRevision: 1, updatedAt: t5, topics: [blueTopic('qa-1', { updatedAt: t5 })] });
     h.upsert(withQa(officialWaiting, fresh));
     await settle();
-    assert.equal(h.calls.length, 3, 'fresh document after key removal alerts immediately');
+    assert.equal(h.calls.length, 2, 'lower restarted generation after key removal must not lower or re-fire the high-water mark');
+    assert.deepEqual(h.timers.pendingDelays(), []);
+
+    // A real generation increase above the retained high-water mark alerts normally again.
+    const t6 = t5 + 1000;
+    h.setNow(t6);
+    const freshAbove = makeQaDoc({ alertRevision: 11, updatedAt: t6, topics: [blueTopic('qa-1', { updatedAt: t6, revision: 4 })] });
+    h.upsert(withQa(officialWaiting, freshAbove));
+    await settle();
+    assert.equal(h.calls.length, 3, 'rev11 above confirmed high-water 10 alerts immediately');
     const tokenB = h.calls[2].body.attributes.alert_token;
     assert.ok(tokenB.length > 0 && tokenB !== tokenA);
-    assert.equal(tokenB, `${t5}-2`);
+    assert.equal(tokenB, `${t6}-2`);
     assert.equal(h.calls[2].body.attributes.sessions[0].state, 'waiting');
     assert.deepEqual(h.timers.pendingDelays(), [], 'pure blue never arms expiry');
   } finally {
@@ -740,6 +765,170 @@ test('R146 relay: new QA review and alertRevision run through the same relayed r
     assert.deepEqual(h.timers.pendingDelays(), []);
   } finally {
     h.manager.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts F3: expiry clearing a review over official error restores error without a fresh alert token or vibration', async () => {
+  const errored = fullAgent('a', 'error', { requiresAttention: true, attentionReason: 'error' });
+  const h = harness([errored]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'error');
+    assert.equal(h.calls[0].body.attributes.alert_token, '', 'boot baseline of official error does not replay');
+
+    const t = NOW + 1000;
+    const expires = t + 5000;
+    h.setNow(t);
+    const doc = makeQaDoc({ alertRevision: 1, updatedAt: t, topics: [orangeTopic('qa-1', expires, { updatedAt: t })] });
+    h.upsert(withQa(errored, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const reviewToken = h.calls[1].body.attributes.alert_token;
+    assert.ok(reviewToken.length > 0);
+    assert.equal(reviewToken, `${t}-1`);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [5000]);
+
+    // Expiry removes the overlay without unread assistant text: the underlying official state is
+    // the same unread error that was already underneath. This is a review dismissal, not a new
+    // entry into official error, so it must reuse the confirmed token and never vibrate again.
+    h.setNow(expires);
+    h.timers.fireTimeout(5000);
+    await settle();
+    assert.equal(h.calls.length, 3, 'recompute(true) reports the restored official error immediately');
+    const restored = h.calls[2].body;
+    assert.equal(restored.state, '1');
+    assert.equal(restored.attributes.sessions[0].state, 'error');
+    assert.equal(restored.attributes.alert_token, reviewToken, 'restoring official error from a cleared review must not mint a fresh token');
+    assert.deepEqual(h.timers.pendingDelays(), []);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts F3: read clearing a review over official completed restores completed without a fresh alert token or vibration', async () => {
+  const completed = fullAgent('a', 'idle', { requiresAttention: true, attentionReason: 'finished' });
+  const h = harness([completed]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'completed');
+    assert.equal(h.calls[0].body.attributes.alert_token, '', 'boot baseline of official completed does not replay');
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const review = makeQaDoc({ alertRevision: 2, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(completed, review));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const reviewToken = h.calls[1].body.attributes.alert_token;
+    assert.ok(reviewToken.length > 0);
+    assert.equal(reviewToken, `${t1}-1`);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+
+    // Mark-read clears the pure-blue review. The underlying official attention was already the
+    // same completed state before the overlay; restoring it is ordinary debounced snapshot work
+    // with the already confirmed token, never a new completed alert.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const readDoc = makeQaDoc({
+      alertRevision: 2,
+      updatedAt: t2,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t2, revision: 2, updatedAt: t2 })],
+    });
+    h.upsert(withQa(completed, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 2, 'restoring official completed uses the ordinary 400ms debounce, not an immediate alert');
+    assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS]);
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 3);
+    const restored = h.calls[2].body;
+    assert.equal(restored.state, '1');
+    assert.equal(restored.attributes.sessions[0].state, 'completed');
+    assert.equal(restored.attributes.alert_token, reviewToken, 'restoring official completed from a cleared review must not mint a fresh token');
+    assert.deepEqual(h.timers.pendingDelays(), []);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts F5: reading a failed same-state QA alert withdraws its stale source and rolls retry back to the confirmed token', async () => {
+  const running = fullAgent('a', 'running');
+  // Call 0: boot baseline succeeds. Call 1: official approval transition succeeds (confirmed token).
+  // Call 2: same-state QA alert is rejected by HA -> enters the 3s retry backoff. Retry succeeds.
+  const h = harness([running], { respond: (_call, index) => (index === 2 ? { ok: false, status: 503 } : { ok: true, status: 200 }) });
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'running');
+
+    const t0 = NOW + 1000;
+    h.setNow(t0);
+    const officialWaiting = { ...running, pendingPermissions: [{ id: 'p' }] };
+    h.upsert(officialWaiting);
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const confirmedToken = h.calls[1].body.attributes.alert_token;
+    assert.equal(confirmedToken, `${t0}-1`);
+    assert.equal(h.calls[1].ok, true);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), []);
+
+    // Same-state QA generation while the official approval still keeps the visible state waiting.
+    const t1 = t0 + 1000;
+    h.setNow(t1);
+    const qaDoc = makeQaDoc({ alertRevision: 1, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, qaDoc));
+    await settle();
+    assert.equal(h.calls.length, 3, 'same-state QA alert is attempted immediately');
+    assert.equal(h.calls[2].ok, false);
+    const qaToken = h.calls[2].body.attributes.alert_token;
+    assert.equal(qaToken, `${t1}-2`);
+    assert.ok(qaToken.length > 0 && qaToken !== confirmedToken);
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'waiting');
+    assert.ok(h.timers.pendingDelays().includes(3000), 'failed QA alert entered the 3s retry backoff');
+
+    // Read clears the QA increment while the official approval keeps sessions[].state="waiting".
+    // The stale QA alert source must be withdrawn even though the visible state string is unchanged,
+    // rolling activeAlertToken back to confirmedToken before the retry timer fires.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const readDoc = makeQaDoc({
+      alertRevision: 1,
+      updatedAt: t2,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t2, revision: 2, updatedAt: t2 })],
+    });
+    h.upsert(withQa(officialWaiting, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 3, 'withdrawing the stale source itself sends no extra POST');
+    assert.ok(h.timers.pendingDelays().includes(3000), 'the already scheduled retry timer is still pending');
+
+    // Retry due: no late vibration may be sent with the revoked QA token; only the previously
+    // confirmed token is re-sent with the still-official waiting snapshot.
+    h.setNow(t2 + 3000);
+    h.timers.fireTimeout(3000);
+    await settle();
+    assert.equal(h.calls.length, 4, 'the existing backoff retry fires once');
+    const retry = h.calls[3].body;
+    assert.equal(retry.state, '1');
+    assert.equal(retry.attributes.sessions[0].state, 'waiting', 'official approval still keeps the session waiting');
+    assert.equal(retry.attributes.alert_token, confirmedToken, 'retry must carry only the previously confirmed token');
+    assert.notEqual(retry.attributes.alert_token, qaToken, 'the revoked QA alert token must never be delivered late');
+    assert.equal(h.calls[3].ok, true);
+    assert.deepEqual(h.timers.pendingDelays(), [], 'backoff exhausted/confirmed; no phantom QA expiry or retry remains');
+  } finally {
+    h.reporter.stop();
   }
   assert.equal(h.timers.pendingTimeouts(), 0);
 });

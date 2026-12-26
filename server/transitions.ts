@@ -30,6 +30,8 @@ export interface ReconcileResult {
 export interface ReviewAlert {
   agent_id: string;
   title: string;
+  /** The trusted review.alertRevision that triggered this same-state waiting refresh. */
+  alertRevision: number;
 }
 
 const ALERT = new Set<IslandState>(["waiting", "error", "completed"]);
@@ -68,11 +70,22 @@ export class SessionTracker {
    * R146: per-agent last observed `review.alertRevision` of a valid owned `session-workbench-qa`
    * v1 document (0 when no valid generation exists). Baseline is recorded on the first reconcile
    * so historical generations are never replayed; later increases on an actionable review while
-   * the visible state was already waiting raise a same-state review alert. A non-actionable doc,
-   * legacy-only data, an invalid doc or a removed key resets the baseline to the current generation
-   * (0 without a valid new document) so a fresh document can alert normally again.
+   * the visible state was already waiting raise a same-state review alert. R146 r2 F4: the stored
+   * value is a monotonic non-decreasing high-water mark `Math.max(last, alertRevision)`; stale older
+   * non-actionable/actionable snapshots, absent keys, legacy-only data and invalid docs never lower
+   * it. Entries are cleaned only when the session is removed/archived (or stops being an eligible
+   * main candidate); a closed sleeping main retains its high-water mark across the sleep.
    */
   private readonly lastReviewAlertRevision = new Map<string, number>();
+  /**
+   * R146 r2 F3: ids whose PREVIOUS visible `waiting` state was carried by an actionable unified
+   * review overlay. When that review is cleared (read/submit/expiry) and the underlying official
+   * state is error/completed again, the restoration is a review dismissal rather than a fresh
+   * entry into an official alert state: no new transition/token/vibration may be emitted.
+   * Entries are removed on removal, archive/non-main exclusion, closed sleep, or whenever the
+   * previous reconcile was not an actionable-review waiting tick.
+   */
+  private readonly reviewWaiting = new Set<string>();
   private booted = false;
 
   reconcile(agents: readonly AgentLike[], nowMs: number, hostServerId?: string): ReconcileResult {
@@ -96,6 +109,9 @@ export class SessionTracker {
     }
     for (const id of [...this.lastReviewAlertRevision.keys()]) {
       if (!byId.has(id)) this.lastReviewAlertRevision.delete(id);
+    }
+    for (const id of [...this.reviewWaiting]) {
+      if (!byId.has(id)) this.reviewWaiting.delete(id);
     }
 
     const ancestorsWithActiveChild = new Set<string>();
@@ -131,6 +147,7 @@ export class SessionTracker {
         this.closedMainIds.delete(agent.id);
         this.resumedCompletedDeadlines.delete(agent.id);
         this.lastReviewAlertRevision.delete(agent.id);
+        this.reviewWaiting.delete(agent.id);
         continue;
       }
       // A main candidate observed asleep is remembered for a later resurrection. Going back to
@@ -139,11 +156,15 @@ export class SessionTracker {
         this.closedMainIds.add(agent.id);
         this.resumedCompletedDeadlines.delete(agent.id);
         this.suppressedFinishedAt.delete(agent.id);
-        this.lastReviewAlertRevision.delete(agent.id);
+        // R146 r2 F4: a sleeping main candidate is neither removed nor archived, so its confirmed
+        // review generation high-water mark is retained across the sleep/resume boundary.
+        // F3: closed breaks the contiguous visible waiting overlay.
+        this.reviewWaiting.delete(agent.id);
         continue;
       }
       if (!isMainSession(agent)) {
         this.lastReviewAlertRevision.delete(agent.id);
+        this.reviewWaiting.delete(agent.id);
         continue;
       }
       const hasActiveChild = ancestorsWithActiveChild.has(agent.id);
@@ -168,6 +189,17 @@ export class SessionTracker {
       const state = classifyState(agent, { hasActiveChild, hasWaitingChild, suppressStaleFinished, review }, nowMs);
       const title = agent.title ?? "";
       const prev = this.sessions.get(agent.id);
+      const wasReviewWaiting = this.reviewWaiting.has(agent.id);
+      if (review.actionable && state === "waiting") this.reviewWaiting.add(agent.id);
+      else this.reviewWaiting.delete(agent.id);
+      // R146 r2 F3: dismissal of a review overlay back to the official error/completed state that
+      // was underneath is NOT a fresh entry into an official alert state. Suppress only that
+      // restoration transition so reporter keeps the already confirmed token (no new vibration).
+      const reviewDismissalToOfficialAlert = wasReviewWaiting
+        && prev !== undefined
+        && prev.state === "waiting"
+        && !review.actionable
+        && (state === "error" || state === "completed");
       this.trackReviewGeneration(agent.id, title, review, prev, state, reviewAlerts);
       if (state === "completed") {
         const sig = finishedSig(agent);
@@ -209,13 +241,13 @@ export class SessionTracker {
       let since: string;
       if (!prev) {
         since = this.booted ? nowIso : approxSince(agent, state, nowIso);
-        if (this.booted && ALERT.has(state)) {
+        if (this.booted && ALERT.has(state) && !reviewDismissalToOfficialAlert) {
           transitions.push({ agent_id: agent.id, title, from: "none", to: state, at: nowIso });
         }
         changed = true;
       } else if (prev.state !== state) {
         since = nowIso;
-        if (this.booted && ALERT.has(state)) {
+        if (this.booted && ALERT.has(state) && !reviewDismissalToOfficialAlert) {
           transitions.push({ agent_id: agent.id, title, from: prev.state, to: state, at: nowIso });
         }
         changed = true;
@@ -264,27 +296,27 @@ export class SessionTracker {
     }
     const trustedRevision = review.source === "qa-v1" ? review.alertRevision : null;
     if (trustedRevision !== null) {
-      if (review.actionable) {
-        if (trustedRevision > lastGeneration) {
-          this.lastReviewAlertRevision.set(agentId, trustedRevision);
-          // A state change into waiting is delivered once by the normal transition/token path below;
-          // only an already-waiting session needs the same-state refresh (never both for one agent).
-          if (prev !== undefined && prev.state === "waiting" && state === "waiting") {
-            reviewAlerts.push({ agent_id: agentId, title });
-          }
+      // R146 r2 F4: the confirmed alert generation is a monotonic high-water mark. A stale older
+      // non-actionable or actionable snapshot can never lower it (otherwise a later, still older
+      // actionable revision above the lowered value would double-alert). Entries are cleaned only
+      // when the session is removed/archived (or otherwise stops being an eligible main session).
+      const highWater = Math.max(lastGeneration, trustedRevision);
+      this.lastReviewAlertRevision.set(agentId, highWater);
+      if (review.actionable && trustedRevision > lastGeneration) {
+        // A state change into waiting is delivered once by the normal transition/token path below;
+        // only an already-waiting session needs the same-state refresh (never both for one agent).
+        if (prev !== undefined && prev.state === "waiting" && state === "waiting") {
+          reviewAlerts.push({ agent_id: agentId, title, alertRevision: trustedRevision });
         }
-        // Equal or stale-older actionable generations never re-alert and never lower the high-water
-        // mark, so an out-of-order replay of an older actionable revision cannot cause duplicates.
-        return;
       }
-      // Valid but non-actionable (read/submitted/expired snapshot or archived): reset the baseline
-      // to the document's current trusted generation; a later real increase alerts normally.
-      this.lastReviewAlertRevision.set(agentId, trustedRevision);
+      // Equal or stale-older actionable generations never re-alert; valid non-actionable snapshots
+      // (read/submitted/expired or QA-doc archived) only ever move the high-water mark upward.
       return;
     }
-    // No trusted new-contract generation (absent key, legacy-only or failed-closed invalid): the
-    // baseline is 0 so a later valid document starting from any generation can alert normally.
-    this.lastReviewAlertRevision.set(agentId, 0);
+    // R146 r2 F4: absent key, legacy-only or failed-closed invalid carries no trusted new
+    // generation and must not reset/downgrade the confirmed high-water mark either. The entry
+    // stays as-is and is cleaned only on session removal/archive (handled by reconcile).
+    if (!this.lastReviewAlertRevision.has(agentId)) this.lastReviewAlertRevision.set(agentId, 0);
   }
 
   snapshot(): IslandSession[] {
