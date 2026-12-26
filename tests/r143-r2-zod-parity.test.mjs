@@ -3,6 +3,7 @@ import test from 'node:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { types } from 'node:util';
 import * as pending from '../server/pending-choices.ts';
 import * as classify from '../server/classify.ts';
 
@@ -16,8 +17,15 @@ import * as classify from '../server/classify.ts';
  * D3  Every strict object reads its declared fields first and then rejects any unknown own or
  *     inherited enumerable string key via for...in (including getter/Proxy-injected keys and
  *     Object.prototype pollution).
- * D4  Every array is snapshotted once (one length read, one read per index, frozen plain copy);
- *     validation consumes only that snapshot, closing stateful-Proxy length TOCTOU bypasses.
+ * D4  Every ordinary non-Proxy array is snapshotted once (one length read, one read per index,
+ *     frozen plain copy); validation consumes only that snapshot.
+ *
+ * R143 r3 final (242-IR-r143-rev): metadata arrives as JSON pure data where JS Proxies cannot
+ * exist, so snapshotArray rejects ANY JS Proxy array fail-closed via node:util types.isProxy before
+ * reading length/indices (no stable-looking Proxy is accepted; closes [0,0,1]/[0,1]/[1,2,2] short-
+ * reporting TOCTOU phantom orange). All seven strict objects read + fully validate ONE field at a
+ * time in exact zod shape declaration order before touching the next field, fixing getter order
+ * drift (card.expiresAt vs items[0].label, submission.selectedIds vs note).
  *
  * Every counterexample is checked against a fresh document instance for the real
  * session-workbench v0.7.4 shared/choices.ts (which imports the real zod@4.6.7) because hostile
@@ -502,7 +510,10 @@ test('R143 r2 D4: stateful Proxy arrays for items/groups/actions/selectedIds can
     assert.equal(oracle.count, 0, `${name}: authority returns zero`);
     assertIrFailClosedEverywhere(`D4 stateful ${name}`, make);
   }
-  // Stable valid proxies still work, and the reporter reads each array length exactly once.
+  // R3 contract boundary: metadata is JSON pure data, where a JavaScript Proxy cannot exist.
+  // Any JS Proxy array is hostile and rejected fail-closed before reading its length, even when
+  // it looks like a stable valid array (the zod runtime accepts the plain-looking stable proxy,
+  // but the reporter deliberately refuses all JS Proxies to rule out TOCTOU phantom orange).
   const stableCases = [
     ['items', (proxy) => makeDoc([makeCard({ items: proxy })]), [{ id: 'a', label: 'A' }]],
     ['groups', (proxy) => makeDoc([makeCard({ groups: proxy })]), [{ id: 'g1', label: 'G' }]],
@@ -514,14 +525,15 @@ test('R143 r2 D4: stateful Proxy arrays for items/groups/actions/selectedIds can
   ];
   for (const [name, build, target] of stableCases) {
     const oracle = swOracle(() => build(statefulProxyArray(target, () => target.length).proxy));
-    assert.equal(oracle.ok, true, `${name}: zod accepts stable proxy array`);
-    assert.equal(oracle.count, 1, `${name}: stable proxy yields one active card`);
+    assert.equal(oracle.ok, true, `${name}: zod runtime accepts a stable plain-looking proxy array`);
+    assert.equal(oracle.count, 1, `${name}: SW oracle counts the stable proxy as one active card`);
+    assertIrFailClosedEverywhere(`D4 r3 legal-looking ${name} Proxy array must be rejected fail-closed`, () => build(statefulProxyArray(target, () => target.length).proxy));
     const { proxy, state } = statefulProxyArray(target, () => target.length);
     const doc = build(proxy);
     const actual = pending.summarizePendingChoices(doc, NOW);
-    assert.deepEqual(actual, { count: 1, earliestExpiresAt: oracle.earliestExpiresAt }, `${name}: stable proxy snapshot remains valid`);
-    assert.equal(state.lengthReads, 1, `${name}: array length must be read exactly once into the immutable snapshot`);
-    assert.equal(state.indexReads, target.length, `${name}: each array index must be copied exactly once`);
+    assert.deepEqual(actual, ZERO, `${name}: any JS Proxy array must be rejected fail-closed`);
+    assert.equal(state.lengthReads, 0, `${name}: a JS Proxy array is rejected before its length is ever read`);
+    assert.equal(state.indexReads, 0, `${name}: a JS Proxy array is rejected before any index is ever read`);
   }
   // Invalid/lying length values fail closed without attempting unbounded copies.
   for (const badLength of [Number.NaN, Number.POSITIVE_INFINITY, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1]) {
@@ -531,4 +543,125 @@ test('R143 r2 D4: stateful Proxy arrays for items/groups/actions/selectedIds can
     };
     assertIrFailClosedEverywhere(`D4 items invalid length ${String(badLength)}`, make);
   }
+});
+
+// ---------------------------------------------------------------------------------------------
+// R3 D4: short-reporting stateful Proxy arrays and every legal-looking Proxy array fail closed
+// ---------------------------------------------------------------------------------------------
+
+test('R143 r3 D4: short-reporting stateful Proxy arrays [0,0,1]/[0,1]/[1,2,2] and legal-looking Proxy arrays are rejected fail-closed', (t) => {
+  if (!requireSw(t)) return;
+  const shortReporting = [
+    ['items length [0,0,1] hides invalid first element', (proxy) => makeDocRaw([makeCard({ items: proxy })]), [null], [0, 0, 1]],
+    ['items length [0,1] hides invalid first element', (proxy) => makeDocRaw([makeCard({ items: proxy })]), [null], [0, 1]],
+    ['items length [1,2,2] hides invalid second element', (proxy) => makeDocRaw([makeCard({ items: proxy })]), [{ id: 'a', label: 'A' }, null], [1, 2, 2]],
+    ['groups length [0,0,1] hides invalid first element', (proxy) => makeDocRaw([makeCard({ groups: proxy })]), [null], [0, 0, 1]],
+    ['actions length [1,2,2] hides invalid second element', (proxy) => makeDocRaw([makeCard({ actions: proxy })]), [{ id: 'ok', label: 'OK' }, null], [1, 2, 2]],
+    ['selectedIds length [0,0,1] hides invalid first element', (proxy) => makeDocRaw([
+      makeCard({ cardId: 'valid-sibling', expiresAt: NOW + 7000 }),
+      makeCard({ cardId: 'submitted', submission: { action: 'ok', selectedIds: proxy, messageId: 'm1', submittedAt: NOW - 1, sendFailed: false } }),
+    ]), [123], [0, 0, 1]],
+  ];
+  for (const [label, build, target, sequence] of shortReporting) {
+    const make = () => build(statefulProxyArray(target, sequence).proxy);
+    const oracle = swOracle(make);
+    assert.equal(oracle.ok, false, `${label}: SW/zod rejects the short-reporting Proxy schedule`);
+    assert.equal(oracle.count, 0, `${label}: SW authority returns zero`);
+    assertIrFailClosedEverywhere(`D4 r3 ${label}`, make);
+  }
+  // Explicitly reject every legal-looking Proxy array, including stable fixed-length proxies on
+  // all four array fields; plain non-Proxy arrays remain accepted.
+  const legalLooking = [
+    ['items stable valid Proxy', (proxy) => makeDocRaw([makeCard({ items: proxy })]), [{ id: 'a', label: 'A' }]],
+    ['groups stable valid Proxy', (proxy) => makeDocRaw([makeCard({ groups: proxy })]), [{ id: 'g1', label: 'G' }]],
+    ['actions stable valid Proxy', (proxy) => makeDocRaw([makeCard({ actions: proxy })]), [{ id: 'ok', label: 'OK' }]],
+    ['selectedIds stable valid Proxy', (proxy) => makeDocRaw([
+      makeCard({ cardId: 'valid-sibling', expiresAt: NOW + 7000 }),
+      makeCard({ cardId: 'submitted', submission: { action: 'ok', selectedIds: proxy, messageId: 'm1', submittedAt: NOW - 1, sendFailed: false } }),
+    ]), ['a']],
+  ];
+  for (const [label, build, target] of legalLooking) {
+    const make = () => build(statefulProxyArray(target, () => target.length).proxy);
+    assertIrFailClosedEverywhere(`D4 r3 ${label}`, make);
+    const { proxy, state } = statefulProxyArray(target, () => target.length);
+    const doc = build(proxy);
+    assert.deepEqual(pending.summarizePendingChoices(doc, NOW), ZERO, `${label}: any JS Proxy array is rejected whole-document`);
+    assert.equal(state.lengthReads, 0, `${label}: types.isProxy rejects before length is read`);
+    assert.equal(state.indexReads, 0, `${label}: types.isProxy rejects before any index is read`);
+  }
+  // Boundary: ordinary non-Proxy JSON-style arrays stay valid.
+  const plain = makeDoc([makeCard({ items: [{ id: 'a', label: 'A' }], groups: [], actions: [{ id: 'ok', label: 'OK' }] })]);
+  assert.equal(types.isProxy(plain.cards.c1.items), false);
+  assert.deepEqual(pending.summarizePendingChoices(plain, NOW), { count: 1, earliestExpiresAt: NOW + 60_000 });
+});
+
+// ---------------------------------------------------------------------------------------------
+// R3 N1: strict objects read and validate one field at a time in exact zod shape declaration order
+// ---------------------------------------------------------------------------------------------
+
+test('R143 r3 N1-1: expiresAt getter cannot repair an invalid items[0].label because items is read and validated first', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const item = { id: 'a', label: '' }; // invalid at the moment the card schema reaches `items`
+    const card = makeCard({ items: [item] });
+    Object.defineProperty(card, 'expiresAt', {
+      enumerable: true,
+      configurable: true,
+      get() { item.label = 'A'; return NOW + 60_000; }, // appears later in storedChoiceCardSchema shape
+    });
+    return makeDocRaw([card]);
+  };
+  const oracle = swOracle(make);
+  assert.equal(oracle.ok, false, 'SW/zod validates items before reading expiresAt and rejects blank label');
+  assert.equal(oracle.count, 0, 'SW authority count is zero');
+  const actual = assertIrMatchesSw('N1-1 expiresAt getter repairs invalid item', make);
+  assert.equal(actual.count, 0);
+  assertIrFailClosedEverywhere('N1-1 expiresAt getter repairs invalid item', make);
+});
+
+test('R143 r3 N1-3: expiresAt getter cannot corrupt an already-validated items[0].label because items is read and validated first', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const item = { id: 'a', label: 'A' }; // valid when the card schema reaches `items`
+    const card = makeCard({ items: [item] });
+    Object.defineProperty(card, 'expiresAt', {
+      enumerable: true,
+      configurable: true,
+      get() { item.label = ''; return NOW + 60_000; }, // mutates raw item only after items was already validated
+    });
+    return makeDocRaw([card]);
+  };
+  const oracle = swOracle(make);
+  assert.equal(oracle.ok, true, 'SW/zod keeps the already-validated item and accepts the card');
+  assert.equal(oracle.count, 1, 'SW authority count is one');
+  assert.equal(oracle.earliestExpiresAt, NOW + 60_000);
+  const actual = assertIrMatchesSw('N1-3 expiresAt getter corrupts already-validated item', make);
+  assert.equal(actual.count, 1);
+  assert.equal(actual.earliestExpiresAt, NOW + 60_000);
+  const agent = makeAgent('main', make());
+  assert.deepEqual(pending.pendingChoicesSummary(agent, NOW), { count: 1, earliestExpiresAt: NOW + 60_000 });
+  assert.equal(pending.hasPendingUserChoices(makeAgent('main', make()), NOW), true);
+  assert.equal(classify.classifyState(makeAgent('main', make()), undefined, NOW), 'waiting');
+});
+
+test('R143 r3 N1-2: selectedIds index getter mutates note before note is read, matching submission shape order', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const submission = { action: 'ok', selectedIds: ['placeholder'], note: 'good', messageId: 'm1', submittedAt: NOW - 1, sendFailed: false };
+    Object.defineProperty(submission.selectedIds, '0', {
+      enumerable: true,
+      configurable: true,
+      get() { submission.note = ''; return 'a'; }, // selectedIds is validated before `note` is read
+    });
+    return makeDocRaw([
+      makeCard({ cardId: 'valid-sibling', expiresAt: NOW + 7000 }),
+      makeCard({ cardId: 'submitted', submission }),
+    ]);
+  };
+  const oracle = swOracle(make);
+  assert.equal(oracle.ok, false, 'SW/zod reads selectedIds before note and rejects the now-blank note');
+  assert.equal(oracle.count, 0, 'SW authority count is zero (whole document rejected, sibling not counted)');
+  const actual = assertIrMatchesSw('N1-2 selectedIds index getter clears note', make);
+  assert.equal(actual.count, 0);
+  assertIrFailClosedEverywhere('N1-2 selectedIds index getter clears note', make);
 });

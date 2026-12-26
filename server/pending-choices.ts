@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import type { AgentLike } from "./agent-fields.ts";
 import { isMainSession } from "./filter.ts";
 
@@ -30,7 +31,15 @@ import { isMainSession } from "./filter.ts";
  *   enumerable string keys via `for...in`; inherited unknowns, `Object.prototype` pollution and
  *   unknown keys injected while getters/traps run all fail closed.
  * - D4: every array is snapshotted once (one length read, one read per index, frozen plain copy);
- *   validation only consumes that immutable snapshot, closing stateful-Proxy length TOCTOU.
+ *   validation only consumes that immutable snapshot. R143 r3: metadata is JSON pure data where
+ *   JS Proxies cannot exist, so `snapshotArray` uses `node:util` `types.isProxy` at entry and
+ *   rejects ANY JS Proxy array fail-closed before reading length/indices — stateful Proxies such
+ *   as length schedules [0,0,1]/[0,1]/[1,2,2] can no longer under-report length and light a
+ *   phantom orange. Ordinary non-Proxy arrays keep the single immutable snapshot path.
+ * - R143 r3 N1: all seven zod strict objects read ONE declared field at a time in the exact
+ *   `shared/choices.ts` shape order and validate it (including nested structures) before touching
+ *   the next field; unknown keys are checked via `for...in` only after every field was read and
+ *   validated. Getter side effects therefore observe the same order as real zod@4.6.7.
  *
  * Legacy compatibility boundary (same as the workbench schema): a complete v1 document may still
  * carry v0.4.1 cards without `resolved`, old submissions without `delivery`, and omitted
@@ -186,11 +195,14 @@ function isId(value: unknown): value is string {
 }
 
 /**
- * D4: take a one-time, immutable plain-array snapshot. The length is read exactly once and each
- * index is read exactly once into a fresh frozen array; every later check consumes only the
- * snapshot, never the raw (possibly stateful Proxy) input.
+ * D4: take a one-time, immutable plain-array snapshot. R143 r3: any JS Proxy array is rejected
+ * fail-closed immediately via `node:util` `types.isProxy`, before reading length or any index;
+ * this decouples safety from zod's private read counts and closes stateful-Proxy TOCTOU phantom
+ * orange for good. For ordinary (non-Proxy) arrays the length is read exactly once and each index
+ * is read exactly once into a fresh frozen array; every later check consumes only the snapshot.
  */
 function snapshotArray(value: unknown, maxLength: number): readonly unknown[] | null {
+  if (types.isProxy(value)) return null;
   if (!Array.isArray(value)) return null;
   const length: unknown = value.length;
   if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > maxLength) return null;
@@ -203,61 +215,86 @@ function snapshotArray(value: unknown, maxLength: number): readonly unknown[] | 
 
 function isValidChoiceGroup(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  const { id, label } = value;
+  // R143 r3 N1: zod shape order — id, label; read + validate each before reading the next.
+  const id = value.id;
   if (!isId(id)) return false;
+  const label = value.label;
   if (!isTrimmedBoundedString(label, 1, 80)) return false;
   return hasOnlyDeclaredEnumerableKeys(value, GROUP_KEYS);
 }
 
 function isValidChoiceItem(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  const { id, label, description, recommended, detail, groupId, defaultChecked } = value;
+  // R143 r3 N1: zod shape order — id, label, description, recommended, detail, groupId, defaultChecked.
+  const id = value.id;
   if (!isId(id)) return false;
+  const label = value.label;
   if (!isTrimmedBoundedString(label, 1, 160)) return false;
+  const description = value.description;
   if (!isOptionalTrimmedString(description, 300)) return false;
+  const recommended = value.recommended;
   if (!isOptionalBoolean(recommended)) return false;
+  const detail = value.detail;
   if (!isOptionalTrimmedString(detail, 600)) return false;
+  const groupId = value.groupId;
   if (groupId !== undefined && !isId(groupId)) return false;
+  const defaultChecked = value.defaultChecked;
   if (!isOptionalBoolean(defaultChecked)) return false;
   return hasOnlyDeclaredEnumerableKeys(value, ITEM_KEYS);
 }
 
 function isValidChoiceAction(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  const { id, label, kind, submitsSelections } = value;
+  // R143 r3 N1: zod shape order — id, label, kind, submitsSelections.
+  const id = value.id;
   if (typeof id !== "string" || !ACTION_ID_RE.test(id)) return false;
+  const label = value.label;
   if (!isTrimmedBoundedString(label, 1, 40)) return false;
+  const kind = value.kind;
   if (!isOptionalEnum(kind, ACTION_KINDS)) return false;
+  const submitsSelections = value.submitsSelections;
   if (!isOptionalBoolean(submitsSelections)) return false;
   return hasOnlyDeclaredEnumerableKeys(value, ACTION_KEYS);
 }
 
 function isValidChoiceSubmission(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  const { action, selectedIds, note, messageId, submittedAt, sendFailed, delivery } = value;
+  // R143 r3 N1: zod shape order — action, selectedIds, note, messageId, submittedAt, sendFailed,
+  // delivery; each field is read and fully validated before the next field is touched.
+  const action = value.action;
   if (!isBoundedString(action, 1, 32)) return false;
+  const selectedIds = value.selectedIds;
   const selectedIdsSnapshot = snapshotArray(selectedIds, 50);
   if (selectedIdsSnapshot === null) return false;
   for (let index = 0; index < selectedIdsSnapshot.length; index += 1) {
     if (!isBoundedString(selectedIdsSnapshot[index], 1, 32)) return false;
   }
+  const note = value.note;
   if (note !== undefined && !isBoundedString(note, 1, 4000)) return false;
+  const messageId = value.messageId;
   if (!isBoundedString(messageId, 1, 256)) return false;
+  const submittedAt = value.submittedAt;
   if (!isNonNegativeInteger(submittedAt)) return false;
+  const sendFailed = value.sendFailed;
   if (typeof sendFailed !== "boolean") return false;
+  const delivery = value.delivery;
   if (delivery !== undefined) {
     if (typeof delivery !== "string" || !DELIVERY_STATES.has(delivery)) return false;
-    // superRefine: explicit delivery and legacy sendFailed must agree.
-    if (sendFailed !== (delivery === "failed")) return false;
   }
-  return hasOnlyDeclaredEnumerableKeys(value, SUBMISSION_KEYS);
+  if (!hasOnlyDeclaredEnumerableKeys(value, SUBMISSION_KEYS)) return false;
+  // superRefine runs after the strict shape parse: explicit delivery and legacy sendFailed agree.
+  if (delivery !== undefined && sendFailed !== (delivery === "failed")) return false;
+  return true;
 }
 
 function isValidChoiceResolved(value: unknown): boolean {
   if (!isRecord(value)) return false;
-  const { at, reason, note } = value;
+  // R143 r3 N1: zod shape order — at, reason, note.
+  const at = value.at;
   if (!isNonNegativeInteger(at)) return false;
+  const reason = value.reason;
   if (typeof reason !== "string" || !RESOLVE_REASONS.has(reason)) return false;
+  const note = value.note;
   if (note !== undefined && !isBoundedString(note, 1, 300)) return false;
   return hasOnlyDeclaredEnumerableKeys(value, RESOLVED_KEYS);
 }
@@ -271,53 +308,53 @@ interface ValidatedCard {
 
 function parseStoredChoiceCard(value: unknown): ValidatedCard | null {
   if (!isRecord(value)) return null;
-  const {
-    cardId,
-    inputKey,
-    title,
-    hint,
-    detail,
-    mode,
-    allowNote,
-    notePlaceholder,
-    noteRequired,
-    groups,
-    items,
-    actions,
-    createdAt,
-    expiresAt,
-    submission,
-    resolved,
-  } = value;
+  // R143 r3 N1: exact storedChoiceCardSchema shape order; never destructure/read a later field
+  // before the current field (including its nested arrays/objects) has been fully validated.
+  const cardId = value.cardId;
   if (!isBoundedString(cardId, 1, 64)) return null;
+  const inputKey = value.inputKey;
   if (!isBoundedString(inputKey, 1, 8000)) return null;
+  const title = value.title;
   if (!isBoundedString(title, 1, 120)) return null;
+  const hint = value.hint;
   if (!isOptionalBoundedString(hint, 300)) return null;
+  const detail = value.detail;
   if (!isOptionalBoundedString(detail, 2000)) return null;
+  const mode = value.mode;
   if (!isOptionalEnum(mode, CHOICE_MODES)) return null; // omitted -> default "multi"
+  const allowNote = value.allowNote;
   if (!isOptionalBoolean(allowNote)) return null; // omitted -> default false
+  const notePlaceholder = value.notePlaceholder;
   if (!isOptionalBoundedString(notePlaceholder, 200)) return null;
+  const noteRequired = value.noteRequired;
   if (!isOptionalBoolean(noteRequired)) return null;
+  const groups = value.groups;
   const groupsSnapshot = snapshotArray(groups, 8);
   if (groupsSnapshot === null) return null;
   for (let index = 0; index < groupsSnapshot.length; index += 1) {
     if (!isValidChoiceGroup(groupsSnapshot[index])) return null;
   }
+  const items = value.items;
   const itemsSnapshot = snapshotArray(items, 50);
   if (itemsSnapshot === null) return null;
   for (let index = 0; index < itemsSnapshot.length; index += 1) {
     if (!isValidChoiceItem(itemsSnapshot[index])) return null;
   }
+  const actions = value.actions;
   const actionsSnapshot = snapshotArray(actions, 4);
   if (actionsSnapshot === null || actionsSnapshot.length < 1) return null;
   for (let index = 0; index < actionsSnapshot.length; index += 1) {
     if (!isValidChoiceAction(actionsSnapshot[index])) return null;
   }
+  const createdAt = value.createdAt;
   if (!isNonNegativeInteger(createdAt)) return null;
+  const expiresAt = value.expiresAt;
   if (!isNonNegativeInteger(expiresAt)) return null;
   // `submission` is required nullable; undefined/missing is invalid, null is "not submitted".
+  const submission = value.submission;
   if (submission !== null && !isValidChoiceSubmission(submission)) return null;
   // `resolved` is nullable().optional(): undefined/null mean unresolved; any other value validates.
+  const resolved = value.resolved;
   if (resolved !== undefined && resolved !== null && !isValidChoiceResolved(resolved)) return null;
   // D3: strict check runs after all known fields/nested values have been read and validated.
   if (!hasOnlyDeclaredEnumerableKeys(value, CARD_KEYS)) return null;
@@ -357,12 +394,19 @@ function parseCardsRecord(value: unknown): ValidatedCard[] | null {
 
 function parseChoicesDoc(rawMetadataValue: unknown): ValidatedChoicesDoc | null {
   if (!isRecord(rawMetadataValue)) return null;
-  const { version, agentId, nextSeq, archivedAt, updatedAt, cards } = rawMetadataValue;
+  // R143 r3 N1: exact choicesDocSchema shape order — version, agentId, nextSeq, archivedAt,
+  // updatedAt, cards; read + validate each before touching the next.
+  const version = rawMetadataValue.version;
   if (version !== 1) return null;
+  const agentId = rawMetadataValue.agentId;
   if (!isBoundedString(agentId, 1, 256)) return null;
+  const nextSeq = rawMetadataValue.nextSeq;
   if (!isPositiveInteger(nextSeq)) return null;
+  const archivedAt = rawMetadataValue.archivedAt;
   if (archivedAt !== null && !isNonNegativeInteger(archivedAt)) return null;
+  const updatedAt = rawMetadataValue.updatedAt;
   if (!isNonNegativeInteger(updatedAt)) return null;
+  const cards = rawMetadataValue.cards;
   const validatedCards = parseCardsRecord(cards);
   if (validatedCards === null) return null;
   // D3: for...in check after the declared fields (including cards) were read and validated.
