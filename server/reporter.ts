@@ -286,12 +286,20 @@ export function createReporter(deps: ReporterDeps) {
       if (agent) {
         try {
           const review = readWorkbenchReview(agent, atNow);
-          revokeReviewSource = review.source === "qa-v1"
-            && review.alertRevision !== null
-            && review.alertRevision >= expectedReviewRevision
-            && review.actionable === false;
+          // R146 r4 R3-01: a pending QA token is revoked whenever the current key is no longer a
+          // valid owned unarchived qa-v1 document at all: key removed (legacy fallback), explicit
+          // null, malformed/invalid, wrong owner or archived. Only a valid qa-v1 document from an
+          // equal/newer generation that is explicitly non-actionable also revokes it.
+          revokeReviewSource = review.source !== "qa-v1"
+            || (
+              review.source === "qa-v1"
+              && review.alertRevision !== null
+              && review.alertRevision >= expectedReviewRevision
+              && review.actionable === false
+            );
         } catch {
-          revokeReviewSource = false;
+          // A reader throw is equivalent to an invalid current key: never keep a stale QA token.
+          revokeReviewSource = true;
         }
       }
       if (revokeReviewSource) dropSource(id);

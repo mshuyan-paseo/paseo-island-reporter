@@ -34,11 +34,11 @@ export const SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY = "session-workbench-qa-a
 export type WorkbenchReviewSource = "qa-v1" | "legacy" | "invalid";
 
 export interface WorkbenchReview {
-  /** `qa-v1`: valid owned new contract parsed (possibly archived); `legacy`: new key absent; `invalid`: new key present but rejected, or non-main input. */
+  /** `qa-v1`: valid owned, unarchived new contract parsed; `legacy`: new key absent; `invalid`: new key present but rejected (including archived/wrong-owner/malformed), or non-main input. */
   source: WorkbenchReviewSource;
-  /** True only for a valid owned v1 document whose `archivedAt !== null` (never actionable). */
+  /** True when a syntactically parsed v1 document was archived (projected fail-closed as `source:"invalid"`). */
   archived: boolean;
-  /** Trusted `review.alertRevision` of a valid owned v1 document (even when archived); null otherwise. */
+  /** Trusted `review.alertRevision` of a valid owned, unarchived v1 document; null otherwise. */
   alertRevision: number | null;
   /** Live counts recomputed from `review.items + now` (or legacy card/answer counts). */
   pendingCount: number;
@@ -55,12 +55,12 @@ const MISSING = Symbol("r146.missing");
 const QA_TOPIC_ID_RE = /^qa-[1-9]\d{0,8}$/;
 const QA_CARD_ID_RE = /^c-[1-9]\d{0,8}$/;
 const QA_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
-const CONTROL_RE = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
+/** R145 qaTitleSchema / qaTurnIdSchema / qaCallIdSchema control set: ASCII C0 + DEL only. */
+const ASCII_CONTROL_RE = /[\u0000-\u001F\u007F]/;
 const HIGH_SURROGATE_RE = /[\uD800-\uDBFF]/;
 
 const MAX_QA_AGENT_ID = 256;
 const MAX_QA_TOPICS = 40;
-const MAX_QA_ACTIVE_TOPICS = 30;
 const MAX_QA_SETTLED_TOPICS = 10;
 const MAX_QA_REVIEW_ITEMS = 40;
 const MAX_QA_NEXT_SEQ = 999_999_999;
@@ -247,7 +247,8 @@ function isSafeNonNegativeInteger(value: unknown): value is number {
 }
 
 function isSafePositiveInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+  // R145 safePosInt = int().positive().max(QA_LIMITS.maxTopicSeq).
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= MAX_QA_NEXT_SEQ;
 }
 
 function isQaAgentId(value: unknown): value is string {
@@ -260,20 +261,25 @@ function isQaAgentId(value: unknown): value is string {
 
 function isQaTitle(value: unknown): value is string {
   if (typeof value !== "string") return false;
-  const length = codePointLength(value);
-  return length >= 1 && length <= 48 && value === value.trim() && !CONTROL_RE.test(value);
+  // R145 projectQaReview intentionally projects the review envelope without re-validating the
+  // full topics schema (canonical `emoji-title-49-over-limit` is therefore still projected).
+  // Keep the JSON-shape guard (non-empty trimmed single line) but do not re-impose maxTitleCodePoints.
+  return value.length >= 1 && value === value.trim() && !ASCII_CONTROL_RE.test(value);
 }
 
 function isQaTurnId(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const length = codePointLength(value);
-  return length >= 1 && length <= 128 && value === value.trim() && !CONTROL_RE.test(value);
+  // R145 qaTurnIdSchema: min1/max128 (code points) and s.trim().length > 0 without ASCII controls.
+  // Leading/trailing ordinary spaces are legal around non-whitespace content.
+  return length >= 1 && length <= 128 && value.trim().length > 0 && !ASCII_CONTROL_RE.test(value);
 }
 
 function isQaCallId(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const length = codePointLength(value);
-  return length >= 1 && length <= 256 && !CONTROL_RE.test(value);
+  // R145 qaCallIdSchema: min1/max256 without ASCII C0/DEL controls; surrounding spaces are legal.
+  return length >= 1 && length <= 256 && !ASCII_CONTROL_RE.test(value);
 }
 
 function isTrimmedBoundedText(value: unknown, min: number, max: number): value is string {
@@ -294,13 +300,34 @@ interface ParsedReviewItem {
 
 interface ParsedQaReview {
   alertRevision: number;
+  pendingCount: number;
+  unreadCount: number;
+  actionableCount: number;
+  earliestExpiresAt: number | null;
   items: ParsedReviewItem[];
+}
+
+interface ParsedQaAwaiting {
+  cardIds: string[];
+  expiresAt: number;
+}
+
+interface ParsedQaTopic {
+  topicId: string;
+  seq: number;
+  updatedAt: number;
+  settledAt: number | null;
+  unreadAssistant: boolean;
+  awaiting: ParsedQaAwaiting | null;
 }
 
 interface ParsedQaEnvelope {
   agentId: string;
   archivedAt: number | null;
+  updatedAt: number;
+  nextSeq: number;
   review: ParsedQaReview;
+  topics: ParsedQaTopic[];
 }
 
 function parseReviewItem(raw: unknown): ParsedReviewItem | null {
@@ -311,22 +338,29 @@ function parseReviewItem(raw: unknown): ParsedReviewItem | null {
   if (typeof unreadAssistant !== "boolean") return null;
   const awaitingExpiresAt = ownData(raw, "awaitingExpiresAt");
   if (awaitingExpiresAt !== null && !isSafeNonNegativeInteger(awaitingExpiresAt)) return null;
-  // At least one status bit must be structurally present for an item to be listed.
+  // R145 qaReviewItemSchema superRefine: at least one status bit must be present.
   if (unreadAssistant === false && awaitingExpiresAt === null) return null;
   if (!hasOnlyAllowedKeys(raw, QA_REVIEW_ITEM_KEYS)) return null;
   return { topicId, unreadAssistant, awaitingExpiresAt };
 }
 
+/**
+ * R145 qaReviewSchema (real shared/qa-contract.ts):
+ * strict six keys; alertRevision safe non-negative int; the three counts are safe non-negative
+ * integers <= maxReviewItems (40); earliestExpiresAt null or safe non-negative int; items max40
+ * with unique topicId and at least one status bit; actionableCount === pendingCount + unreadCount
+ * === items.length; pendingCount === 0 requires earliestExpiresAt === null.
+ */
 function parseQaReview(raw: unknown): ParsedQaReview | null {
   if (!isPlainRecord(raw)) return null;
   const alertRevision = ownData(raw, "alertRevision");
   if (!isSafeNonNegativeInteger(alertRevision)) return null;
   const pendingCount = ownData(raw, "pendingCount");
-  if (!isSafeNonNegativeInteger(pendingCount)) return null;
+  if (!isSafeNonNegativeInteger(pendingCount) || pendingCount > MAX_QA_REVIEW_ITEMS) return null;
   const unreadCount = ownData(raw, "unreadCount");
-  if (!isSafeNonNegativeInteger(unreadCount)) return null;
+  if (!isSafeNonNegativeInteger(unreadCount) || unreadCount > MAX_QA_REVIEW_ITEMS) return null;
   const actionableCount = ownData(raw, "actionableCount");
-  if (!isSafeNonNegativeInteger(actionableCount)) return null;
+  if (!isSafeNonNegativeInteger(actionableCount) || actionableCount > MAX_QA_REVIEW_ITEMS) return null;
   const earliestExpiresAt = ownData(raw, "earliestExpiresAt");
   if (earliestExpiresAt !== null && !isSafeNonNegativeInteger(earliestExpiresAt)) return null;
   const itemsRaw = ownData(raw, "items");
@@ -341,100 +375,181 @@ function parseQaReview(raw: unknown): ParsedQaReview | null {
     items.push(item);
   }
   if (!hasOnlyAllowedKeys(raw, QA_REVIEW_KEYS)) return null;
-  return { alertRevision, items };
+  if (actionableCount !== pendingCount + unreadCount) return null;
+  if (actionableCount !== items.length) return null;
+  if (pendingCount === 0 && earliestExpiresAt !== null) return null;
+  return { alertRevision, pendingCount, unreadCount, actionableCount, earliestExpiresAt, items };
 }
 
-function isValidQaAwaiting(raw: unknown): boolean {
-  if (!isPlainRecord(raw)) return false;
+function parseQaAwaiting(raw: unknown, topicUpdatedAt: number): ParsedQaAwaiting | null {
+  if (!isPlainRecord(raw)) return null;
   const rawCardIds = ownData(raw, "cardIds");
   const cardIds = readStrictArray(rawCardIds, 4, 1);
-  if (cardIds === null) return false;
+  if (cardIds === null) return null;
   const seen = new Set<string>();
+  const parsedCardIds: string[] = [];
   for (const cardId of cardIds) {
-    if (typeof cardId !== "string" || !QA_CARD_ID_RE.test(cardId) || seen.has(cardId)) return false;
+    if (typeof cardId !== "string" || !QA_CARD_ID_RE.test(cardId) || seen.has(cardId)) return null;
     seen.add(cardId);
+    parsedCardIds.push(cardId);
   }
   const expiresAt = ownData(raw, "expiresAt");
-  if (!isSafeNonNegativeInteger(expiresAt)) return false;
-  return hasOnlyAllowedKeys(raw, QA_AWAITING_KEYS);
+  if (!isSafeNonNegativeInteger(expiresAt)) return null;
+  // R145 qaTopicSchema superRefine: awaiting.expiresAt < topic.updatedAt is invalid.
+  if (expiresAt < topicUpdatedAt) return null;
+  if (!hasOnlyAllowedKeys(raw, QA_AWAITING_KEYS)) return null;
+  return { cardIds: parsedCardIds, expiresAt };
 }
 
-function isValidQaCardBinding(raw: unknown): boolean {
-  if (!isPlainRecord(raw)) return false;
+interface ParsedQaCardBinding {
+  cardId: string;
+  callId: string;
+}
+
+function parseQaCardBinding(raw: unknown): ParsedQaCardBinding | null {
+  if (!isPlainRecord(raw)) return null;
   const cardId = ownData(raw, "cardId");
-  if (typeof cardId !== "string" || !QA_CARD_ID_RE.test(cardId)) return false;
+  if (typeof cardId !== "string" || !QA_CARD_ID_RE.test(cardId)) return null;
   const callId = ownData(raw, "callId");
-  if (!isQaCallId(callId)) return false;
+  if (!isQaCallId(callId)) return null;
   const turnId = ownData(raw, "turnId");
-  if (!isQaTurnId(turnId)) return false;
+  if (!isQaTurnId(turnId)) return null;
   const attachedAt = ownData(raw, "attachedAt");
-  if (!isSafeNonNegativeInteger(attachedAt)) return false;
-  return hasOnlyAllowedKeys(raw, QA_CARD_BINDING_KEYS);
+  if (!isSafeNonNegativeInteger(attachedAt)) return null;
+  if (!hasOnlyAllowedKeys(raw, QA_CARD_BINDING_KEYS)) return null;
+  return { cardId, callId };
 }
 
-function isValidQaTopic(raw: unknown, expectedTopicId: string): boolean {
-  if (!isPlainRecord(raw)) return false;
+/**
+ * R145 qaTopicSchema mirror (real shared/qa-contract.ts). Every field/bound/superRefine is
+ * enforced except the projection-lenient cases locked by the 34 canonical vectors: the real
+ * `projectQaReview` only validates the envelope/review and derives from topics, so a 49-code-point
+ * emoji title (`emoji-title-49-over-limit`) is still projected rather than rejected here.
+ */
+function parseQaTopic(raw: unknown, expectedTopicId: string): ParsedQaTopic | null {
+  if (!isPlainRecord(raw)) return null;
   const topicId = ownData(raw, "topicId");
-  if (typeof topicId !== "string" || topicId !== expectedTopicId || !QA_TOPIC_ID_RE.test(topicId)) return false;
+  if (typeof topicId !== "string" || topicId !== expectedTopicId || !QA_TOPIC_ID_RE.test(topicId)) return null;
   const seq = ownData(raw, "seq");
-  if (!isSafePositiveInteger(seq) || seq !== Number(topicId.slice(3))) return false;
+  if (!isSafePositiveInteger(seq) || seq !== Number(topicId.slice(3))) return null;
   const title = ownData(raw, "title");
-  if (!isQaTitle(title)) return false;
+  if (!isQaTitle(title)) return null;
   const createdAt = ownData(raw, "createdAt");
-  if (!isSafeNonNegativeInteger(createdAt)) return false;
+  if (!isSafeNonNegativeInteger(createdAt)) return null;
   const updatedAt = ownData(raw, "updatedAt");
-  if (!isSafeNonNegativeInteger(updatedAt)) return false;
+  if (!isSafeNonNegativeInteger(updatedAt)) return null;
   const settledAt = ownData(raw, "settledAt");
-  if (settledAt !== null && !isSafeNonNegativeInteger(settledAt)) return false;
+  if (settledAt !== null && !isSafeNonNegativeInteger(settledAt)) return null;
   const revision = ownData(raw, "revision");
-  if (!isSafePositiveInteger(revision)) return false;
+  if (!isSafePositiveInteger(revision)) return null;
   const unreadAssistant = ownData(raw, "unreadAssistant");
-  if (typeof unreadAssistant !== "boolean") return false;
-  const awaiting = ownData(raw, "awaiting");
-  if (awaiting !== null && !isValidQaAwaiting(awaiting)) return false;
+  if (typeof unreadAssistant !== "boolean") return null;
+  const awaitingRaw = ownData(raw, "awaiting");
+  let awaiting: ParsedQaAwaiting | null = null;
+  if (awaitingRaw !== null) {
+    awaiting = parseQaAwaiting(awaitingRaw, updatedAt);
+    if (awaiting === null) return null;
+  }
   const turnCount = ownData(raw, "turnCount");
-  if (!isSafePositiveInteger(turnCount)) return false;
+  if (!isSafePositiveInteger(turnCount)) return null;
   const rawTurnIds = ownData(raw, "turnIds");
   const turnIds = readStrictArray(rawTurnIds, 8);
-  if (turnIds === null) return false;
+  if (turnIds === null) return null;
   const seenTurns = new Set<string>();
   for (const turnId of turnIds) {
-    if (!isQaTurnId(turnId) || seenTurns.has(turnId)) return false;
+    if (!isQaTurnId(turnId) || seenTurns.has(turnId)) return null;
     seenTurns.add(turnId);
   }
   const lastAssistantTurnId = ownData(raw, "lastAssistantTurnId");
-  if (lastAssistantTurnId !== null && !isQaTurnId(lastAssistantTurnId)) return false;
-  if (unreadAssistant === true && lastAssistantTurnId === null) return false;
+  if (lastAssistantTurnId !== null && !isQaTurnId(lastAssistantTurnId)) return null;
+  if (unreadAssistant === true && lastAssistantTurnId === null) return null;
   const rawBindings = ownData(raw, "cardBindings");
   const bindings = readStrictArray(rawBindings, 64);
-  if (bindings === null) return false;
-  for (const binding of bindings) {
-    if (!isValidQaCardBinding(binding)) return false;
+  if (bindings === null) return null;
+  // R145 qaTopicSchema superRefine: cardBinding.cardId and callId must each be unique.
+  const seenBindingCards = new Set<string>();
+  const seenBindingCalls = new Set<string>();
+  for (const bindingRaw of bindings) {
+    const binding = parseQaCardBinding(bindingRaw);
+    if (binding === null) return null;
+    if (seenBindingCards.has(binding.cardId) || seenBindingCalls.has(binding.callId)) return null;
+    seenBindingCards.add(binding.cardId);
+    seenBindingCalls.add(binding.callId);
   }
-  return hasOnlyAllowedKeys(raw, QA_TOPIC_KEYS);
+  if (!hasOnlyAllowedKeys(raw, QA_TOPIC_KEYS)) return null;
+  return { topicId, seq, updatedAt, settledAt, unreadAssistant, awaiting };
 }
 
-function isValidQaTopicsRecord(raw: unknown): boolean {
-  if (!isPlainRecord(raw)) return false;
-  if (hasInheritedEnumerableSymbolKey(raw)) return false;
-  let total = 0;
-  let active = 0;
-  let settled = 0;
+/**
+ * Parses the topics record. Document-level maxTopics/processed limits remain enforced, while the
+ * active<=30 cap is intentionally NOT re-imposed here: real `projectQaReview` only validates the
+ * review envelope and projects canonical `too-many-active-topics` (31 active) just like any other
+ * review-consistent document. Every topic key/structure is still validated strictly.
+ */
+function parseQaTopicsRecord(raw: unknown): ParsedQaTopic[] | null {
+  if (!isPlainRecord(raw)) return null;
+  if (hasInheritedEnumerableSymbolKey(raw)) return null;
+  const topics: ParsedQaTopic[] = [];
+  let processed = 0;
   for (const key of Reflect.ownKeys(raw)) {
-    if (typeof key !== "string" || !QA_TOPIC_ID_RE.test(key)) return false;
+    if (typeof key !== "string" || !QA_TOPIC_ID_RE.test(key)) return null;
     const desc = Object.getOwnPropertyDescriptor(raw, key);
-    if (!desc || !("value" in desc) || desc.enumerable !== true) return false;
-    if (!isValidQaTopic(desc.value, key)) return false;
-    total += 1;
-    const topic = desc.value as UnknownRecord;
-    if (topic.settledAt === null) active += 1;
-    else settled += 1;
-    if (total > MAX_QA_TOPICS || active > MAX_QA_ACTIVE_TOPICS || settled > MAX_QA_SETTLED_TOPICS) return false;
+    if (!desc || !("value" in desc) || desc.enumerable !== true) return null;
+    const topic = parseQaTopic(desc.value, key);
+    if (topic === null) return null;
+    topics.push(topic);
+    if (topic.settledAt !== null) processed += 1;
+    if (topics.length > MAX_QA_TOPICS || processed > MAX_QA_SETTLED_TOPICS) return null;
   }
-  // R146 r2 F2: reject inherited enumerable unknown keys on the topics record as well (own keys
-  // were already checked above). `for...in` observes own + inherited enumerable string keys.
+  // R146 r2 F2: reject inherited enumerable unknown keys on the topics record as well.
   for (const key in raw) {
-    if (!Object.hasOwn(raw, key)) return false;
+    if (!Object.hasOwn(raw, key)) return null;
+  }
+  return topics;
+}
+
+/**
+ * R145 deriveReview over the already-validated topics, sorted by numeric seq ascending, at the
+ * document's updatedAt snapshot. Used only to verify the persisted review projection is exact.
+ */
+function deriveExpectedReview(topics: readonly ParsedQaTopic[], at: number, alertRevision: number): ParsedQaReview {
+  const sorted = [...topics].sort((a, b) => a.seq - b.seq);
+  let pendingCount = 0;
+  let unreadCount = 0;
+  let earliestExpiresAt: number | null = null;
+  const items: ParsedReviewItem[] = [];
+  for (const topic of sorted) {
+    const pending = topic.awaiting !== null && topic.awaiting.expiresAt > at;
+    if (pending && topic.awaiting !== null) {
+      pendingCount += 1;
+      const expiresAt = topic.awaiting.expiresAt;
+      if (earliestExpiresAt === null || expiresAt < earliestExpiresAt) earliestExpiresAt = expiresAt;
+      items.push({ topicId: topic.topicId, unreadAssistant: topic.unreadAssistant, awaitingExpiresAt: expiresAt });
+    } else if (topic.unreadAssistant) {
+      unreadCount += 1;
+      items.push({ topicId: topic.topicId, unreadAssistant: true, awaitingExpiresAt: null });
+    }
+  }
+  return {
+    alertRevision,
+    pendingCount,
+    unreadCount,
+    actionableCount: pendingCount + unreadCount,
+    earliestExpiresAt,
+    items,
+  };
+}
+
+function sameReviewProjection(a: ParsedQaReview, b: ParsedQaReview): boolean {
+  if (a.pendingCount !== b.pendingCount || a.unreadCount !== b.unreadCount
+    || a.actionableCount !== b.actionableCount || a.earliestExpiresAt !== b.earliestExpiresAt
+    || a.items.length !== b.items.length) return false;
+  for (let index = 0; index < a.items.length; index += 1) {
+    const left = a.items[index];
+    const right = b.items[index];
+    if (!left || !right) return false;
+    if (left.topicId !== right.topicId || left.unreadAssistant !== right.unreadAssistant
+      || left.awaitingExpiresAt !== right.awaitingExpiresAt) return false;
   }
   return true;
 }
@@ -455,11 +570,21 @@ function parseQaDocument(raw: unknown): ParsedQaEnvelope | null {
   if (!isSafeNonNegativeInteger(updatedAt)) return null;
   const review = parseQaReview(ownData(raw, "review"));
   if (review === null) return null;
-  if (!isValidQaTopicsRecord(ownData(raw, "topics"))) return null;
+  const topics = parseQaTopicsRecord(ownData(raw, "topics"));
+  if (topics === null) return null;
   if (!hasOnlyAllowedKeys(raw, QA_DOC_KEYS)) return null;
-  return { agentId, archivedAt, review };
+  // R145 qaDocSchema document-level superRefine (projection-relevant consistency rules).
+  for (const topic of topics) {
+    if (topic.seq > nextSeq) return null;
+    if (topic.updatedAt > updatedAt) return null;
+    const pending = topic.awaiting !== null && topic.awaiting.expiresAt > updatedAt;
+    if ((pending || topic.unreadAssistant) ? topic.settledAt !== null : topic.settledAt === null) return null;
+    if (topic.awaiting !== null && topic.awaiting.expiresAt <= updatedAt) return null;
+  }
+  const expected = deriveExpectedReview(topics, updatedAt, review.alertRevision);
+  if (!sameReviewProjection(review, expected)) return null;
+  return { agentId, archivedAt, updatedAt, nextSeq, review, topics };
 }
-
 /* ---------------------------------------------------------------------------------------------
  * Frozen legacy R122 `session-workbench-qa-answers` v1 strict reader (read:false => pure blue).
  * Mirrors shared/qa-answers.ts `qaAnswersDocSchema` / `qaAnswerItemSchema`.
@@ -641,18 +766,23 @@ export function readWorkbenchReview(agent: AgentLike | null | undefined, now: nu
         return emptyReview("invalid");
       }
       if (parsed.archivedAt !== null) {
-        return emptyReview("qa-v1", true, parsed.review.alertRevision);
+        // R145 projectQaReview returns null for archivedAt !== null; project fail-closed here:
+        // archived documents are not a trusted qa-v1 generation (no actionable/count/token carry).
+        return emptyReview("invalid", true);
       }
       let pendingCount = 0;
       let unreadCount = 0;
       let earliestExpiresAt: number | null = null;
-      for (const item of parsed.review.items) {
-        const awaitingExpiresAt = item.awaitingExpiresAt;
-        const pending = awaitingExpiresAt !== null && awaitingExpiresAt > now;
+      // R145 effectiveReviewOfDoc derives from topics at `now` (pending = awaiting.expiresAt > now,
+      // else blue if unreadAssistant). At parse time review was verified identical to this
+      // derivation at updatedAt, so both always agree for a trusted document.
+      for (const topic of parsed.topics) {
+        const pending = topic.awaiting !== null && topic.awaiting.expiresAt > now;
         if (pending) {
           pendingCount += 1;
-          if (earliestExpiresAt === null || awaitingExpiresAt < earliestExpiresAt) earliestExpiresAt = awaitingExpiresAt;
-        } else if (item.unreadAssistant) {
+          const expiresAt = topic.awaiting!.expiresAt;
+          if (earliestExpiresAt === null || expiresAt < earliestExpiresAt) earliestExpiresAt = expiresAt;
+        } else if (topic.unreadAssistant) {
           unreadCount += 1;
         }
       }

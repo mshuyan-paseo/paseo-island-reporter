@@ -213,6 +213,59 @@ test('R146 alerts: boot baseline records the current alertRevision without repla
   assert.equal(h.timers.pendingTimeouts(), 0);
 });
 
+test('R146 alerts r4 R3-01: pending rev5 QA alert is withdrawn when its key is removed, null, malformed, wrong-owner or archived', async () => {
+  const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
+  const variants = [
+    ['key removed -> legacy fallback', () => withMeta(officialWaiting, {})],
+    ['explicit null QA key', () => withMeta(officialWaiting, { [QA_KEY]: null })],
+    ['malformed qa-v1 document', () => withMeta(officialWaiting, { [QA_KEY]: { version: 1, agentId: 'a', review: { alertRevision: 5 } } })],
+    ['wrong-owner qa-v1 document', () => withMeta(officialWaiting, { [QA_KEY]: { ...makeQaDoc({ alertRevision: 5, updatedAt: NOW + 1000, topics: [blueTopic('qa-1', { updatedAt: NOW + 1000 })] }), agentId: 'someone-else' } })],
+    ['archived qa-v1 document', () => withMeta(officialWaiting, { [QA_KEY]: { ...makeQaDoc({ alertRevision: 5, updatedAt: NOW + 1000, topics: [blueTopic('qa-1', { updatedAt: NOW + 1000 })] }), agentId: 'a', archivedAt: NOW + 2000 } })],
+  ];
+  for (const [label, current] of variants) {
+    const h = harness([officialWaiting], { respond: (_call, index) => (index === 1 ? { ok: false, status: 503 } : { ok: true, status: 200 }) });
+    try {
+      await h.reporter.start();
+      h.timers.fireTimeout(DEBOUNCE_MS);
+      await settle();
+      assert.equal(h.calls.length, 1, `${label}: boot baseline`);
+      assert.equal(h.calls[0].body.attributes.alert_token, '');
+
+      const t1 = NOW + 1000;
+      h.setNow(t1);
+      const rev5 = makeQaDoc({ alertRevision: 5, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+      h.upsert(withQa(officialWaiting, rev5));
+      await settle();
+      assert.equal(h.calls.length, 2, `${label}: same-state rev5 QA alert starts POST`);
+      const rev5Token = h.calls[1].body.attributes.alert_token;
+      assert.equal(h.calls[1].ok, false, `${label}: rev5 alert 503 enters backoff`);
+      assert.equal(rev5Token, `${t1}-1`);
+      assert.ok(h.timers.pendingDelays().includes(3000), `${label}: retry armed`);
+
+      // The current key is no longer a valid owned unarchived qa-v1 document: the stale pending QA
+      // source must be withdrawn immediately and active rolled back to the confirmed empty token.
+      const t2 = t1 + 1000;
+      h.setNow(t2);
+      h.upsert(current());
+      await settle();
+      assert.equal(h.calls.length, 2, `${label}: withdrawal emits no concurrent POST`);
+      assert.ok(h.timers.pendingDelays().includes(3000), `${label}: retry timer still pending`);
+
+      h.setNow(t2 + 3000);
+      h.timers.fireTimeout(3000);
+      await settle();
+      assert.equal(h.calls.length, 3, `${label}: one backoff retry`);
+      assert.equal(h.calls[2].ok, true, `${label}: retry accepted`);
+      assert.equal(h.calls[2].body.attributes.sessions[0].state, 'waiting', `${label}: official approval still waiting`);
+      assert.equal(h.calls[2].body.attributes.alert_token, '', `${label}: retry carries only the previously confirmed token`);
+      assert.notEqual(h.calls[2].body.attributes.alert_token, rev5Token, `${label}: revoked QA token never delivered late`);
+    } finally {
+      h.reporter.stop();
+    }
+    assert.equal(h.timers.pendingTimeouts(), 0, `${label}: no phantom timers remain`);
+  }
+});
+
 test('R146 alerts r3 R2-01: a new official error occurring during an active review still alerts when the review clears', async () => {
   const running = fullAgent('a', 'running');
   const h = harness([running]);

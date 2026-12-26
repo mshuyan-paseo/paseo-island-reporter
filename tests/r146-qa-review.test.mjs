@@ -439,7 +439,7 @@ test('R146 review: explicit null and malformed new key are authoritative invalid
   assertInvalid(readWorkbenchReview(withMeta(running, { ...legacy, [QA_KEY]: inheritedDoc }), NOW), 'inherited unknown key');
 });
 
-test('R146 review: archivedAt non-null valid new doc is not actionable but still exposes its trusted generation', async () => {
+test('R146 review r4 R145 parity: archivedAt non-null is rejected fail-closed like projectQaReview', async () => {
   const { readWorkbenchReview } = await loadReview();
   const archived = makeQaDoc({ alertRevision: 12, updatedAt: NOW, archivedAt: NOW + 1, topics: [orangeTopic('qa-1', NOW + 5000), blueTopic('qa-2')] });
   const agent = withMeta(mainAgent({ status: 'running' }), {
@@ -448,9 +448,9 @@ test('R146 review: archivedAt non-null valid new doc is not actionable but still
     [QA_ANSWERS_KEY]: legacyAnswersDoc(),
   });
   const review = readWorkbenchReview(agent, NOW);
-  assert.equal(review.source, 'qa-v1');
+  assert.equal(review.source, 'invalid');
   assert.equal(review.archived, true);
-  assert.equal(review.alertRevision, 12);
+  assert.equal(review.alertRevision, null);
   assert.equal(review.actionable, false);
   assertCounts(review, ZERO_COUNTS);
   assert.equal(classify.classifyState(agent, undefined, NOW), 'running');
@@ -514,7 +514,7 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
   for (const seq of [0, -1, 1.5, '1', null, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
     add(`topic seq ${String(seq)}`, (d) => { d.topics['qa-1'].seq = seq; });
   }
-  for (const title of ['', '   ', 'x'.repeat(49), ' leading', 'trailing ', 'two\nlines', 'bad\u0001control', 7, null]) {
+  for (const title of ['', '   ', ' leading', 'trailing ', 'two\nlines', 'bad\u0001control', 7, null]) {
     add(`topic title ${JSON.stringify(title)}`, (d) => { d.topics['qa-1'].title = title; });
   }
   const validTitle48 = '😀'.repeat(48);
@@ -523,7 +523,9 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
   assert.equal(readDoc(okTitle).actionable, true, '48 code-point title is valid');
   const overTitle = base();
   overTitle.topics['qa-1'].title = `${validTitle48}x`;
-  assertInvalid(readDoc(overTitle), 'topic title 49 code points');
+  // R145 projectQaReview projects the validated review envelope without re-validating topics.title;
+  // canonical `emoji-title-49-over-limit` therefore stays actionable (full schema rejects it).
+  assert.equal(readDoc(overTitle).actionable, true, '49 code-point title is projected by R145 parity');
   for (const field of ['createdAt', 'updatedAt']) {
     for (const value of [-1, 1.5, '1', null, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
       add(`topic ${field} ${String(value)}`, (d) => { d.topics['qa-1'][field] = value; });
@@ -534,7 +536,7 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
     add(`topic settledAt ${String(value)}`, (d) => { d.topics['qa-1'].settledAt = value; });
   }
   add('topic missing settledAt', (d) => { delete d.topics['qa-1'].settledAt; });
-  for (const value of [0, -1, 1.5, '1', null, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+  for (const value of [0, -1, 1.5, '1', null, Number.NaN, 1_000_000_000, Number.MAX_SAFE_INTEGER + 1]) {
     add(`topic revision ${String(value)}`, (d) => { d.topics['qa-1'].revision = value; });
   }
   add('topic missing revision', (d) => { delete d.topics['qa-1'].revision; });
@@ -556,12 +558,12 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
     add(`topic turnCount ${String(value)}`, (d) => { d.topics['qa-1'].turnCount = value; });
   }
   add('topic missing turnCount', (d) => { delete d.topics['qa-1'].turnCount; });
-  for (const turnIds of ['turn-1', null, ['turn-1', 'turn-1'], Array.from({ length: 9 }, (_, i) => `turn-${i + 1}`), [''], [' turn'], ['turn\n'], ['x'.repeat(129)], [7]]) {
+  for (const turnIds of ['turn-1', null, ['turn-1', 'turn-1'], Array.from({ length: 9 }, (_, i) => `turn-${i + 1}`), [''], ['   '], ['turn\n'], ['x'.repeat(129)], [7]]) {
     add(`topic turnIds ${JSON.stringify(turnIds)}`, (d) => { d.topics['qa-1'].turnIds = turnIds; });
   }
   add('topic missing turnIds', (d) => { delete d.topics['qa-1'].turnIds; });
   add('unread true requires lastAssistantTurnId', (d) => { d.topics['qa-1'].lastAssistantTurnId = null; });
-  for (const value of ['', ' turn', 'turn ', 'turn\n', 'x'.repeat(129), 7, undefined]) {
+  for (const value of ['', '   ', 'turn\n', 'x'.repeat(129), 7, undefined]) {
     add(`topic lastAssistantTurnId ${JSON.stringify(value)}`, (d) => { d.topics['qa-1'].lastAssistantTurnId = value; });
   }
   for (const cardBindings of ['bindings', null, [null], ['call'], [{}]]) {
@@ -587,14 +589,20 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
   // Accepted legal shapes: 4 unique cards, 8 unique turns, 64 bindings, null lastAssistant when read.
   const rich = base();
   rich.topics['qa-1'].awaiting.cardIds = ['c-1', 'c-2', 'c-3', 'c-4'];
-  rich.topics['qa-1'].turnIds = Array.from({ length: 8 }, (_, i) => `turn-${i + 1}`);
+  rich.topics['qa-1'].turnIds = [...Array.from({ length: 7 }, (_, i) => `turn-${i + 1}`), ' turn with leading and trailing spaces '];
+  rich.topics['qa-1'].lastAssistantTurnId = '  turn-8  ';
   rich.topics['qa-1'].cardBindings = Array.from({ length: 64 }, (_, i) => ({ ...validBinding, cardId: `c-${i + 1}`, callId: `call_${i}` }));
-  assert.equal(readDoc(rich).actionable, true);
+  assert.equal(readDoc(rich).actionable, true, 'leading/trailing ordinary spaces in turnId are legal per R145 qaTurnIdSchema');
   const readSettled = base();
+  readSettled.topics['qa-1'].awaiting = null;
+  readSettled.topics['qa-1'].settledAt = NOW - 1;
   readSettled.topics['qa-1'].unreadAssistant = false;
   readSettled.topics['qa-1'].lastAssistantTurnId = null;
   readSettled.topics['qa-1'].turnIds = [];
-  assert.equal(readDoc(readSettled).actionable, true);
+  readSettled.review = { alertRevision: 3, pendingCount: 0, unreadCount: 0, actionableCount: 0, earliestExpiresAt: null, items: [] };
+  const settledReview = readDoc(readSettled);
+  assert.equal(settledReview.source, 'qa-v1');
+  assert.equal(settledReview.actionable, false, 'null lastAssistantTurnId with settled read topic is a legal quiet shape');
 
   const manyActive = (count) => Array.from({ length: count }, (_, i) => blueTopic(`qa-${i + 1}`));
   const manySettled = (start, count) => Array.from({ length: count }, (_, i) => qaTopic({
@@ -604,7 +612,11 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
   const accepted30 = readDoc(thirtyActive);
   assert.equal(accepted30.actionable, true);
   assert.equal(accepted30.unreadCount, 30);
-  assertInvalid(readDoc(makeQaDoc({ topics: manyActive(31) })), '31 active topics exceed active<=30');
+  // R145 projectQaReview only validates envelope/review and projects topics-derived counts; the
+  // canonical `too-many-active-topics` vector (31 active) is accepted even though full qaDocSchema rejects it.
+  const accepted31 = readDoc(makeQaDoc({ topics: manyActive(31) }));
+  assert.equal(accepted31.actionable, true);
+  assert.equal(accepted31.unreadCount, 31);
   const fortyMixed = readDoc(makeQaDoc({ topics: [...manyActive(30), ...manySettled(31, 10)] }));
   assert.equal(fortyMixed.actionable, true);
   assert.equal(fortyMixed.unreadCount, 30);
