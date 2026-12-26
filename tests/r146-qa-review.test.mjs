@@ -943,3 +943,106 @@ test('R146 review r2 F2: inherited enumerable unknown keys on document, review, 
   assertInvalid(readWorkbenchReview(legacyOrderAgent, NOW), 'legacy answers order array inherited enumerable unknown');
   assert.equal(classify.classifyState(legacyOrderAgent, undefined, NOW), 'running');
 });
+
+test('R146 review r3 R2-03: inherited enumerable Symbol keys on Object.prototype, Array.prototype and custom array prototypes are rejected', async () => {
+  const { readWorkbenchReview } = await loadReview();
+  const running = mainAgent({ status: 'running' });
+  const valid = () => makeQaDoc({ alertRevision: 2, updatedAt: NOW, topics: [orangeTopic('qa-1', NOW + 5000)] });
+
+  // Enumerable Symbol on Object.prototype: invisible to for...in and not an own key of the doc,
+  // yet inherited by the document, review, items, topics and every nested strict object.
+  const objectSym = Symbol('r146ObjectProtoSymbol');
+  let review;
+  try {
+    Object.defineProperty(Object.prototype, objectSym, { value: true, writable: true, configurable: true, enumerable: true });
+    review = readWorkbenchReview(withQa(running, valid()), NOW);
+  } finally {
+    delete Object.prototype[objectSym];
+  }
+  assertInvalid(review, 'Object.prototype inherited enumerable Symbol');
+
+  // Enumerable Symbol on Array.prototype: invisible to for...in, but inherited by review.items.
+  const arraySym = Symbol('r146ArrayProtoSymbol');
+  try {
+    Object.defineProperty(Array.prototype, arraySym, { value: true, writable: true, configurable: true, enumerable: true });
+    review = readWorkbenchReview(withQa(running, valid()), NOW);
+  } finally {
+    delete Array.prototype[arraySym];
+  }
+  assertInvalid(review, 'Array.prototype inherited enumerable Symbol');
+
+  // Enumerable Symbol on a custom prototype in an ordinary array's prototype chain.
+  const customSym = Symbol('r146CustomArrayProtoSymbol');
+  const customProto = Object.create(Array.prototype);
+  Object.defineProperty(customProto, customSym, { value: true, writable: true, configurable: true, enumerable: true });
+  const customDoc = valid();
+  customDoc.review.items = Object.setPrototypeOf([...customDoc.review.items], customProto);
+  assertInvalid(readWorkbenchReview(withQa(running, customDoc), NOW), 'custom array prototype inherited enumerable Symbol');
+
+  // Non-enumerable inherited Symbols remain ordinary built-in metadata (not enumerable pollution):
+  // the same valid doc is accepted once the temporary pollution is removed.
+  const positive = readWorkbenchReview(withQa(running, valid()), NOW);
+  assert.equal(positive.source, 'qa-v1');
+  assert.equal(positive.actionable, true);
+});
+
+test('R146 review r3 R2-03: own non-enumerable fields and hidden Symbol keys are rejected on strict objects, arrays and metadata', async () => {
+  const { readWorkbenchReview } = await loadReview();
+  const running = mainAgent({ status: 'running' });
+  const valid = () => makeQaDoc({ alertRevision: 2, updatedAt: NOW, topics: [orangeTopic('qa-1', NOW + 5000)] });
+  const hiddenSymbol = Symbol('r146HiddenOwnSymbol');
+
+  // Own non-enumerable extra string on the document top level (already hidden from JSON/for...in).
+  let doc = valid();
+  Object.defineProperty(doc, 'hiddenTopField', { value: 1, enumerable: false, configurable: true });
+  assertInvalid(readWorkbenchReview(withQa(running, doc), NOW), 'doc own non-enumerable extra field');
+
+  // Known allowed field made non-enumerable: JSON-like data always carries enumerable own fields.
+  doc = valid();
+  Object.defineProperty(doc, 'version', { value: 1, enumerable: false, configurable: true, writable: true });
+  assertInvalid(readWorkbenchReview(withQa(running, doc), NOW), 'doc own non-enumerable known field');
+
+  // Own non-enumerable Symbol on strict object and on strict array.
+  doc = valid();
+  Object.defineProperty(doc, hiddenSymbol, { value: 1, enumerable: false, configurable: true });
+  assertInvalid(readWorkbenchReview(withQa(running, doc), NOW), 'doc own hidden Symbol');
+
+  doc = valid();
+  Object.defineProperty(doc.review.items, 'hiddenArrayField', { value: 1, enumerable: false, configurable: true });
+  assertInvalid(readWorkbenchReview(withQa(running, doc), NOW), 'items array own non-enumerable extra field');
+
+  doc = valid();
+  Object.defineProperty(doc.review.items, hiddenSymbol, { value: 1, enumerable: false, configurable: true });
+  assertInvalid(readWorkbenchReview(withQa(running, doc), NOW), 'items array own hidden Symbol');
+
+  // Own non-enumerable Symbol on topics record.
+  doc = valid();
+  Object.defineProperty(doc.topics, hiddenSymbol, { value: 1, enumerable: false, configurable: true });
+  assertInvalid(readWorkbenchReview(withQa(running, doc), NOW), 'topics record own hidden Symbol');
+
+  // Metadata is the strict entry object too: hidden non-enumerable strings/Symbols or a
+  // non-enumerable new-QA key must fail closed as invalid, never elevate or fall back to legacy.
+  let metadata = { [QA_KEY]: valid() };
+  Object.defineProperty(metadata, 'hiddenMetadataField', { value: 1, enumerable: false, configurable: true });
+  let agent = { ...running, metadata };
+  let review = readWorkbenchReview(agent, NOW);
+  assertInvalid(review, 'metadata own non-enumerable extra field');
+  assert.equal(review.source, 'invalid');
+  assert.equal(classify.classifyState(agent, undefined, NOW), 'running');
+
+  metadata = { [QA_KEY]: valid() };
+  Object.defineProperty(metadata, hiddenSymbol, { value: 1, enumerable: false, configurable: true });
+  agent = { ...running, metadata };
+  review = readWorkbenchReview(agent, NOW);
+  assertInvalid(review, 'metadata own hidden Symbol');
+  assert.equal(review.source, 'invalid');
+  assert.equal(classify.classifyState(agent, undefined, NOW), 'running');
+
+  metadata = {};
+  Object.defineProperty(metadata, QA_KEY, { value: valid(), enumerable: false, configurable: true, writable: true });
+  agent = { ...running, metadata };
+  review = readWorkbenchReview(agent, NOW);
+  assertInvalid(review, 'metadata own non-enumerable new QA key');
+  assert.equal(review.source, 'invalid');
+  assert.equal(classify.classifyState(agent, undefined, NOW), 'running');
+});

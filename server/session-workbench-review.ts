@@ -142,9 +142,44 @@ function optionalOwnData(record: UnknownRecord, key: string): { ok: boolean; pre
   return { ok: true, present: true, value: desc.value };
 }
 
+/**
+ * R146 r3 R2-03: `for...in` never visits Symbols. Walk the actual prototype chain and reject any
+ * enumerable Symbol property inherited from Object.prototype / Array.prototype / a custom
+ * prototype. Non-enumerable Symbols are ordinary built-in metadata and are ignored here.
+ */
+function hasInheritedEnumerableSymbolKey(value: object): boolean {
+  let proto = Object.getPrototypeOf(value);
+  while (proto !== null) {
+    for (const symbol of Object.getOwnPropertySymbols(proto)) {
+      if (Object.prototype.propertyIsEnumerable.call(proto, symbol)) return true;
+    }
+    proto = Object.getPrototypeOf(proto);
+  }
+  return false;
+}
+
+/**
+ * R146 r3 R2-03: strict JSON-like entry records (metadata/doc) only carry enumerable string own
+ * fields. Own Symbols (even non-enumerable) and own non-enumerable fields are hidden bypasses.
+ */
+function hasHiddenOwnOrInheritedSymbolKeys(value: object): boolean {
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key === "symbol") return true;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || desc.enumerable !== true) return true;
+  }
+  return hasInheritedEnumerableSymbolKey(value);
+}
+
 function hasOnlyAllowedKeys(record: UnknownRecord, allowed: ReadonlySet<string>): boolean {
+  // R146 r3 R2-03: also reject inherited enumerable Symbol keys (invisible to for...in).
+  if (hasInheritedEnumerableSymbolKey(record)) return false;
   for (const key of Reflect.ownKeys(record)) {
     if (typeof key !== "string" || !allowed.has(key)) return false;
+    // Every declared JSON field is an own enumerable data property; hidden non-enumerable own
+    // fields (even with an allowed name) or own Symbols are never valid data.
+    const desc = Object.getOwnPropertyDescriptor(record, key);
+    if (!desc || !("value" in desc) || desc.enumerable !== true) return false;
   }
   // Inherited enumerable keys (prototype pollution / custom prototype) are rejected too.
   for (const key in record) {
@@ -161,6 +196,8 @@ function hasOnlyAllowedKeys(record: UnknownRecord, allowed: ReadonlySet<string>)
 function readStrictArray(value: unknown, maxLength: number, minLength = 0): unknown[] | null {
   if (types.isProxy(value)) return null;
   if (!Array.isArray(value)) return null;
+  // R146 r3 R2-03: inherited enumerable Symbol keys on Array.prototype or a custom prototype.
+  if (hasInheritedEnumerableSymbolKey(value)) return null;
   const lengthDesc = Object.getOwnPropertyDescriptor(value, "length");
   if (!lengthDesc || !("value" in lengthDesc)) return null;
   const length = lengthDesc.value;
@@ -174,7 +211,9 @@ function readStrictArray(value: unknown, maxLength: number, minLength = 0): unkn
     if (!Number.isSafeInteger(index) || index < 0 || index >= length || String(index) !== key) return null;
     if (seen.has(index)) return null;
     const desc = Object.getOwnPropertyDescriptor(value, key);
-    if (!desc || !("value" in desc)) return null;
+    // Own Symbol/extra non-enumerable fields are already rejected above; a canonical own index
+    // must itself be an enumerable data property like a real JSON array element.
+    if (!desc || !("value" in desc) || desc.enumerable !== true) return null;
     out[index] = desc.value;
     seen.add(index);
   }
@@ -377,6 +416,7 @@ function isValidQaTopic(raw: unknown, expectedTopicId: string): boolean {
 
 function isValidQaTopicsRecord(raw: unknown): boolean {
   if (!isPlainRecord(raw)) return false;
+  if (hasInheritedEnumerableSymbolKey(raw)) return false;
   let total = 0;
   let active = 0;
   let settled = 0;
@@ -479,6 +519,7 @@ function parseLegacyQaAnswers(raw: unknown, expectedAgentId: string): { unreadCo
   if (order === null) return null;
   const itemsRaw = ownData(raw, "items");
   if (!isPlainRecord(itemsRaw)) return null;
+  if (hasInheritedEnumerableSymbolKey(itemsRaw)) return null;
   const items = new Map<string, ParsedLegacyAnswerItem>();
   for (const key of Reflect.ownKeys(itemsRaw)) {
     if (typeof key !== "string" || !QA_TOPIC_ID_RE.test(key)) return null;
@@ -583,6 +624,9 @@ export function readWorkbenchReview(agent: AgentLike | null | undefined, now: nu
     // null prototype, never a Proxy/array/custom prototype/class instance/exotic object). Anything
     // else fails closed before any key lookup or legacy fallback.
     if (!isPlainRecord(metadata)) return emptyReview("invalid");
+    // R146 r3 R2-03: metadata is the strict JSON entry record too: no hidden non-enumerable own
+    // fields, no own Symbols (enumerable or not) and no inherited enumerable Symbol pollution.
+    if (hasHiddenOwnOrInheritedSymbolKeys(metadata)) return emptyReview("invalid");
 
     // R146 r2 F1: the `in` operator sees own AND inherited keys. A new QA key inherited through
     // the prototype chain is still authoritative presence: never fall back to legacy. Only an own

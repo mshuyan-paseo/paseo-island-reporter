@@ -177,10 +177,12 @@ export function createReporter(deps: ReporterDeps) {
   /**
    * R146 r2 F5: per-agent review generation behind an unconfirmed same-state `reviewAlerts` token.
    * Such a token stays pending only while the unified review is still a valid actionable qa-v1
-   * document at the same or a newer generation. Once QA is read/cleared/submitted/expired,
-   * archived, removed or corrupted, the source is withdrawn even if official needs_input keeps the
-   * visible state `"waiting"`, and activeAlertToken rolls back to the last confirmed token so a
-   * backoff retry can never deliver a stale QA vibration late.
+   * document at the same or a newer generation. R146 r3 R2-02: only a valid snapshot at the same
+   * or newer generation that is explicitly non-actionable (read/submitted/expired/archived review)
+   * may withdraw it; an out-of-order older snapshot never revokes the newer pending token. When
+   * withdrawn (even if official needs_input keeps the visible state `"waiting"`), activeAlertToken
+   * rolls back to the last confirmed token so a backoff retry can never deliver a stale QA
+   * vibration late.
    */
   const pendingReviewAlertRevisions = new Map<string, number>();
   // Single-flight: at most one snapshot POST in flight. A change arriving mid-flight only marks
@@ -276,19 +278,23 @@ export function createReporter(deps: ReporterDeps) {
       const expectedReviewRevision = pendingReviewAlertRevisions.get(id);
       if (expectedReviewRevision === undefined) continue;
       const agent = agents.get(id);
-      let reviewStillActionable = false;
+      // R146 r3 R2-02: only a SAME or NEWER trusted generation that is valid and explicitly
+      // non-actionable (read/submitted/expired/archived review) may withdraw the pending source.
+      // Any out-of-order OLDER snapshot (review.alertRevision < expectedRevision), whatever its
+      // actionable bit says, is stale and must never revoke the newer pending token.
+      let revokeReviewSource = false;
       if (agent) {
         try {
           const review = readWorkbenchReview(agent, atNow);
-          reviewStillActionable = review.source === "qa-v1"
-            && review.actionable
+          revokeReviewSource = review.source === "qa-v1"
             && review.alertRevision !== null
-            && review.alertRevision >= expectedReviewRevision;
+            && review.alertRevision >= expectedReviewRevision
+            && review.actionable === false;
         } catch {
-          reviewStillActionable = false;
+          revokeReviewSource = false;
         }
       }
-      if (!reviewStillActionable) dropSource(id);
+      if (revokeReviewSource) dropSource(id);
     }
     if (pendingAlertSources.size === 0 && activeAlertToken !== confirmedAlertToken) {
       activeAlertToken = confirmedAlertToken;
@@ -314,10 +320,12 @@ export function createReporter(deps: ReporterDeps) {
     }
     if (ok) {
       snapshotRetryAttempt = 0;
-      if (sentToken) confirmedAlertToken = sentToken;
-      // Only clear the sources when this success carries the newest token; an older in-flight
-      // success must not wipe a newer unconfirmed token queued while it was in flight.
+      // R146 r3 in-flight race: a late success may only promote/confirm the token when it is still
+      // the current active token. If QA was read/cleared while this POST was in flight,
+      // activeAlertToken has already rolled back; never confirm/resurrect the revoked token.
+      // Only the current success clears its sources (an older success must not wipe a newer one).
       if (sentToken === activeAlertToken) {
+        if (sentToken) confirmedAlertToken = sentToken;
         pendingAlertSources.clear();
         pendingReviewAlertRevisions.clear();
       }

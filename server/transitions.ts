@@ -2,7 +2,7 @@ import type { AgentLike } from "./agent-fields.ts";
 import type { IslandSession, IslandState } from "../shared/types.ts";
 import { classifyState, officialStateBucket } from "./classify.ts";
 import { isMainCandidateIgnoringClosed, isMainSession, resolveLocalParentId } from "./filter.ts";
-import { readWorkbenchReview } from "./session-workbench-review.ts";
+import { readWorkbenchReview, type WorkbenchReview } from "./session-workbench-review.ts";
 
 export interface Transition {
   agent_id: string;
@@ -32,6 +32,31 @@ export interface ReviewAlert {
   title: string;
   /** The trusted review.alertRevision that triggered this same-state waiting refresh. */
   alertRevision: number;
+}
+
+/**
+ * R146 r3 R2-01: neutral non-actionable probe review used to classify the underlying official
+ * state without ANY review overlay (new QA v1 or legacy choices/answers). `classifyState` accepts
+ * this via context.review so it never re-reads metadata for the probe.
+ */
+const UNDERLYING_OFFICIAL_PROBE: WorkbenchReview = Object.freeze({
+  source: "invalid",
+  archived: false,
+  alertRevision: null,
+  pendingCount: 0,
+  unreadCount: 0,
+  actionableCount: 0,
+  actionable: false,
+  earliestExpiresAt: null,
+});
+
+interface UnderlyingOfficialTrack {
+  /** Official/underlying visible state with the unified review overlay removed. */
+  state: IslandState | null;
+  /** Alert anchor (explicit attentionTimestamp or the time this tracker entered the alert state). */
+  alertAnchor: string | null;
+  /** True when a genuinely new underlying error/completed arose while a review covered it. */
+  pendingAlert: boolean;
 }
 
 const ALERT = new Set<IslandState>(["waiting", "error", "completed"]);
@@ -79,13 +104,23 @@ export class SessionTracker {
   private readonly lastReviewAlertRevision = new Map<string, number>();
   /**
    * R146 r2 F3: ids whose PREVIOUS visible `waiting` state was carried by an actionable unified
-   * review overlay. When that review is cleared (read/submit/expiry) and the underlying official
-   * state is error/completed again, the restoration is a review dismissal rather than a fresh
-   * entry into an official alert state: no new transition/token/vibration may be emitted.
-   * Entries are removed on removal, archive/non-main exclusion, closed sleep, or whenever the
-   * previous reconcile was not an actionable-review waiting tick.
+   * review overlay. r3 R2-01: this flag is only one condition for suppression; the underlying
+   * official error/completed must also be the SAME pre-existing alert (state + anchor unchanged)
+   * rather than a new occurrence hidden behind the overlay. Entries are removed on removal,
+   * archive/non-main exclusion, closed sleep, or whenever the previous reconcile was not an
+   * actionable-review waiting tick.
    */
   private readonly reviewWaiting = new Set<string>();
+  /**
+   * R146 r3 R2-01: independent underlying-official-state tracking for every eligible main session.
+   * F3 originally suppressed every review dismissal that exposed error/completed, which also hid
+   * genuinely NEW official errors/completions that happened while the review (or official
+   * permission waiting) covered them. This map records the overlay-free state, its alert anchor
+   * and whether a new underlying alert occurred behind the overlay but has not been delivered yet.
+   */
+  private readonly underlyingOfficial = new Map<string, UnderlyingOfficialTrack>();
+  /** Monotonic sequence for fallback "entered official alert state at this tick" anchors. */
+  private underlyingAlertEntrySeq = 0;
   private booted = false;
 
   reconcile(agents: readonly AgentLike[], nowMs: number, hostServerId?: string): ReconcileResult {
@@ -112,6 +147,9 @@ export class SessionTracker {
     }
     for (const id of [...this.reviewWaiting]) {
       if (!byId.has(id)) this.reviewWaiting.delete(id);
+    }
+    for (const id of [...this.underlyingOfficial.keys()]) {
+      if (!byId.has(id)) this.underlyingOfficial.delete(id);
     }
 
     const ancestorsWithActiveChild = new Set<string>();
@@ -148,6 +186,7 @@ export class SessionTracker {
         this.resumedCompletedDeadlines.delete(agent.id);
         this.lastReviewAlertRevision.delete(agent.id);
         this.reviewWaiting.delete(agent.id);
+        this.underlyingOfficial.delete(agent.id);
         continue;
       }
       // A main candidate observed asleep is remembered for a later resurrection. Going back to
@@ -160,11 +199,13 @@ export class SessionTracker {
         // review generation high-water mark is retained across the sleep/resume boundary.
         // F3: closed breaks the contiguous visible waiting overlay.
         this.reviewWaiting.delete(agent.id);
+        this.underlyingOfficial.delete(agent.id);
         continue;
       }
       if (!isMainSession(agent)) {
         this.lastReviewAlertRevision.delete(agent.id);
         this.reviewWaiting.delete(agent.id);
+        this.underlyingOfficial.delete(agent.id);
         continue;
       }
       const hasActiveChild = ancestorsWithActiveChild.has(agent.id);
@@ -187,19 +228,73 @@ export class SessionTracker {
       // R146: read the unified review once at the same sample; classification and alertRevision share it.
       const review = readWorkbenchReview(agent, nowMs);
       const state = classifyState(agent, { hasActiveChild, hasWaitingChild, suppressStaleFinished, review }, nowMs);
+      // R146 r3 R2-01: independently classify the underlying official state with the review overlay
+      // removed (same sample/context). This can be error/completed even while the visible island is
+      // waiting because of an actionable review or official needs_input.
+      const underlyingState = classifyState(agent, {
+        hasActiveChild,
+        hasWaitingChild,
+        suppressStaleFinished,
+        review: UNDERLYING_OFFICIAL_PROBE,
+      }, nowMs);
+      const prevUnderlying = this.underlyingOfficial.get(agent.id);
+      const underlyingIsAlert = underlyingState === "error" || underlyingState === "completed";
+      let underlyingAnchor: string | null = null;
+      if (underlyingIsAlert) {
+        const attentionTimestamp = typeof agent.attentionTimestamp === "string" && agent.attentionTimestamp.length > 0
+          ? agent.attentionTimestamp
+          : null;
+        if (attentionTimestamp !== null) {
+          underlyingAnchor = `attn:${attentionTimestamp}`;
+        } else if (
+          prevUnderlying
+          && prevUnderlying.state === underlyingState
+          && prevUnderlying.alertAnchor !== null
+          && prevUnderlying.alertAnchor.startsWith("enter:")
+        ) {
+          // No explicit attentionTimestamp: reuse the entry timing of this same continuous alert
+          // state so ordinary heartbeat/updatedAt changes do not look like a new occurrence.
+          underlyingAnchor = prevUnderlying.alertAnchor;
+        } else {
+          this.underlyingAlertEntrySeq += 1;
+          underlyingAnchor = `enter:${underlyingState}:${nowIso}:${this.underlyingAlertEntrySeq}`;
+        }
+      }
+      const underlyingAlertIsNew = this.booted
+        && underlyingIsAlert
+        && (
+          prevUnderlying === undefined
+          || prevUnderlying.state !== underlyingState
+          || prevUnderlying.alertAnchor !== underlyingAnchor
+        );
+      const reviewCoversVisibleWaiting = review.actionable && state === "waiting";
+      const previousPendingUnderlyingAlert = prevUnderlying?.pendingAlert === true;
+      const underlyingAlertPendingDelivery = underlyingIsAlert
+        && (previousPendingUnderlyingAlert || (this.booted && reviewCoversVisibleWaiting && underlyingAlertIsNew));
+      // Persist after this tick: a pending hidden alert stays pending only while the review still
+      // covers it; once exposed/delivered (or no longer an underlying alert) the flag resets.
+      this.underlyingOfficial.set(agent.id, {
+        state: underlyingState,
+        alertAnchor: underlyingIsAlert ? underlyingAnchor : null,
+        pendingAlert: underlyingIsAlert && reviewCoversVisibleWaiting && underlyingAlertPendingDelivery,
+      });
       const title = agent.title ?? "";
       const prev = this.sessions.get(agent.id);
       const wasReviewWaiting = this.reviewWaiting.has(agent.id);
       if (review.actionable && state === "waiting") this.reviewWaiting.add(agent.id);
       else this.reviewWaiting.delete(agent.id);
-      // R146 r2 F3: dismissal of a review overlay back to the official error/completed state that
-      // was underneath is NOT a fresh entry into an official alert state. Suppress only that
-      // restoration transition so reporter keeps the already confirmed token (no new vibration).
+      // R146 r2 F3 + r3 R2-01: a review dismissal that reveals the SAME pre-existing underlying
+      // official error/completed alert is not a fresh entry and stays silent (reuses confirmed
+      // token). If the underlying official state genuinely entered a NEW error/completed alert
+      // while covered (hidden pending flag) or enters it on this very reveal tick, do NOT suppress:
+      // it must produce a fresh alert token and immediate alert normally.
       const reviewDismissalToOfficialAlert = wasReviewWaiting
         && prev !== undefined
         && prev.state === "waiting"
         && !review.actionable
-        && (state === "error" || state === "completed");
+        && underlyingIsAlert
+        && !underlyingAlertIsNew
+        && !underlyingAlertPendingDelivery;
       this.trackReviewGeneration(agent.id, title, review, prev, state, reviewAlerts);
       if (state === "completed") {
         const sig = finishedSig(agent);

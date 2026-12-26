@@ -213,6 +213,430 @@ test('R146 alerts: boot baseline records the current alertRevision without repla
   assert.equal(h.timers.pendingTimeouts(), 0);
 });
 
+test('R146 alerts r3 R2-01: a new official error occurring during an active review still alerts when the review clears', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'running');
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const review = makeQaDoc({ alertRevision: 1, updatedAt: t1, topics: [orangeTopic('qa-1', t1 + 20_000, { updatedAt: t1 })] });
+    h.upsert(withQa(running, review));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const reviewToken = h.calls[1].body.attributes.alert_token;
+    assert.equal(reviewToken, `${t1}-1`);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+
+    // While the review overlay is active, the underlying official state genuinely changes from
+    // running to a NEW unread error. The visible island stays waiting, so no separate token yet;
+    // the tracker must remember that this underlying alert is new, not pre-existing.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const errored = {
+      ...running,
+      status: 'error',
+      requiresAttention: true,
+      attentionReason: 'error',
+      attentionTimestamp: '2026-12-26T10:00:00.000Z',
+    };
+    h.upsert(withQa(errored, review));
+    await settle();
+    assert.equal(h.calls.length, 2, 'overlay keeps the island waiting without a second token while still covered');
+    assert.equal(h.calls[1].body.attributes.alert_token, reviewToken);
+
+    // Clearing the review uncovers the NEW official error: this must be a real new alert token
+    // and immediate POST, never suppressed as if it were the old pre-overlay error.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    const readDoc = makeQaDoc({
+      alertRevision: 1,
+      updatedAt: t3,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t3, revision: 2, updatedAt: t3 })],
+    });
+    h.upsert(withQa(errored, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 3, 'new underlying official error revealed by review dismissal alerts immediately');
+    const revealed = h.calls[2].body.attributes.alert_token;
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'error');
+    assert.equal(revealed, `${t3}-2`);
+    assert.notEqual(revealed, reviewToken, 'a truly new underlying error must not reuse the old review token');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'no debounce or expiry remains after the alert flush');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts r3 R2-01: a new official completed occurring during an active review still alerts when the review is read', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const review = makeQaDoc({ alertRevision: 1, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(running, review));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const reviewToken = h.calls[1].body.attributes.alert_token;
+    assert.equal(reviewToken, `${t1}-1`);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+
+    // Underlying official state transitions running -> completed (new unread finish anchor) while
+    // the pure-blue review still covers it with visible waiting.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const completed = {
+      ...running,
+      status: 'idle',
+      requiresAttention: true,
+      attentionReason: 'finished',
+      attentionTimestamp: '2026-12-26T11:00:00.000Z',
+    };
+    h.upsert(withQa(completed, review));
+    await settle();
+    assert.equal(h.calls.length, 2, 'still covered by review: no separate completed POST yet');
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+
+    // Reading the review uncovers the new completed state: it must alert with a fresh token.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    const readDoc = makeQaDoc({
+      alertRevision: 1,
+      updatedAt: t3,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t3, revision: 2, updatedAt: t3 })],
+    });
+    h.upsert(withQa(completed, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 3, 'new underlying official completed revealed by review read alerts immediately');
+    const revealed = h.calls[2].body.attributes.alert_token;
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'completed');
+    assert.equal(revealed, `${t3}-2`);
+    assert.notEqual(revealed, reviewToken, 'new completion during the overlay must not be suppressed');
+    assert.deepEqual(h.timers.pendingDelays(), []);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts r3 R2-01: clearing QA and official permission waiting together reveals a new error and still alerts', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const review = makeQaDoc({ alertRevision: 1, updatedAt: t1, topics: [orangeTopic('qa-1', t1 + 20_000, { updatedAt: t1 })] });
+    const permissionWaiting = { ...running, pendingPermissions: [{ id: 'p' }] };
+    h.upsert(withQa(permissionWaiting, review));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const reviewToken = h.calls[1].body.attributes.alert_token;
+    assert.equal(reviewToken, `${t1}-1`);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+
+    // While official permission waiting (needs_input) and the review both keep the island waiting,
+    // the session acquires a new unread error. Official needs_input still masks it underneath.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const maskedError = {
+      ...permissionWaiting,
+      status: 'error',
+      requiresAttention: true,
+      attentionReason: 'error',
+      attentionTimestamp: '2026-12-26T12:00:00.000Z',
+    };
+    h.upsert(withQa(maskedError, review));
+    await settle();
+    assert.equal(h.calls.length, 2, 'official needs_input plus review still hides the new error underneath');
+
+    // QA is read AND the official permission clears in the same update: the newly exposed error is
+    // genuinely new (previous underlying official state was permission waiting), so it must alert.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    const cleared = { ...maskedError, pendingPermissions: [] };
+    const readDoc = makeQaDoc({
+      alertRevision: 1,
+      updatedAt: t3,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t3, revision: 2, updatedAt: t3 })],
+    });
+    h.upsert(withQa(cleared, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 3, 'new official error exposed by simultaneous QA + permission clearance alerts immediately');
+    const revealed = h.calls[2].body.attributes.alert_token;
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'error');
+    assert.equal(revealed, `${t3}-2`);
+    assert.notEqual(revealed, reviewToken);
+    assert.deepEqual(h.timers.pendingDelays(), []);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts r3 R2-02: an out-of-order older actionable rev4 during rev5 backoff never withdraws the pending rev5 token', async () => {
+  const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
+  // Call 0 boot baseline succeeds; call 1 rev5 QA same-state alert is rejected -> 3s backoff;
+  // call 2 retry succeeds.
+  const h = harness([officialWaiting], { respond: (_call, index) => (index === 1 ? { ok: false, status: 503 } : { ok: true, status: 200 }) });
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.alert_token, '');
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const rev5 = makeQaDoc({ alertRevision: 5, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, rev5));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[1].ok, false);
+    const rev5Token = h.calls[1].body.attributes.alert_token;
+    assert.equal(rev5Token, `${t1}-1`);
+    assert.ok(h.timers.pendingDelays().includes(3000), 'rev5 alert failed and entered 3s retry backoff');
+
+    // An out-of-order, OLDER actionable rev4 snapshot arrives during backoff. It is below the
+    // pending rev5 generation: it must not withdraw the rev5 pending source/token.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const staleRev4 = makeQaDoc({ alertRevision: 4, updatedAt: t2, topics: [blueTopic('qa-1', { updatedAt: t2, revision: 1 })] });
+    h.upsert(withQa(officialWaiting, staleRev4));
+    await settle();
+    assert.equal(h.calls.length, 2, 'stale rev4 emits no new alert');
+    assert.ok(h.timers.pendingDelays().includes(3000), 'rev5 retry timer stays armed');
+
+    // Backoff retry due: the still-pending genuine rev5 token must be delivered, not dropped to
+    // an empty/older confirmed token; no permanent loss of the newer QA notification.
+    const retryAt = t2 + 3000;
+    h.setNow(retryAt);
+    h.timers.fireTimeout(3000);
+    await settle();
+    assert.equal(h.calls.length, 3, 'rev5 backoff retry fires once');
+    const retry = h.calls[2].body;
+    assert.equal(h.calls[2].ok, true);
+    assert.equal(retry.attributes.sessions[0].state, 'waiting');
+    assert.equal(retry.attributes.alert_token, rev5Token, 'older actionable rev4 must never revoke the newer pending rev5 token');
+    assert.deepEqual(h.timers.pendingDelays(), []);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts r3 R2-02: an out-of-order older non-actionable rev4 during rev5 backoff does not withdraw the pending rev5 token', async () => {
+  const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
+  const h = harness([officialWaiting], { respond: (_call, index) => (index === 1 ? { ok: false, status: 503 } : { ok: true, status: 200 }) });
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const rev5 = makeQaDoc({ alertRevision: 5, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, rev5));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[1].ok, false);
+    const rev5Token = h.calls[1].body.attributes.alert_token;
+    assert.equal(rev5Token, `${t1}-1`);
+    assert.ok(h.timers.pendingDelays().includes(3000));
+
+    // Older non-actionable rev4 arrives out of order (below pending rev5): its actionable=false
+    // must NOT be allowed to withdraw the newer rev5 pending alert.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const staleReadRev4 = makeQaDoc({
+      alertRevision: 4,
+      updatedAt: t2,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t2, revision: 2, updatedAt: t2 })],
+    });
+    h.upsert(withQa(officialWaiting, staleReadRev4));
+    await settle();
+    assert.equal(h.calls.length, 2, 'stale rev4 read snapshot emits nothing');
+    assert.ok(h.timers.pendingDelays().includes(3000), 'rev5 backoff retry remains armed');
+
+    // A harmless title change forces the next ordinary snapshot (400ms debounce). The still-active
+    // token must be the pending rev5 QA token, proving stale rev4 did not roll it back.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    h.upsert(withQa({ ...officialWaiting, title: 'Renamed official waiting' }, staleReadRev4));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    assert.ok(h.timers.pendingDelays().includes(DEBOUNCE_MS));
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 3, 'ordinary debounced snapshot delivers the still-pending rev5 token');
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'waiting');
+    assert.equal(h.calls[2].body.attributes.alert_token, rev5Token, 'older non-actionable rev4 must not revoke the newer pending rev5 token');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts r3 R2-02: a genuine same-generation read of rev5 withdraws the pending source and rolls the retry back to the confirmed token', async () => {
+  const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
+  const h = harness([officialWaiting], { respond: (_call, index) => (index === 1 ? { ok: false, status: 503 } : { ok: true, status: 200 }) });
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.alert_token, '');
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const rev5 = makeQaDoc({ alertRevision: 5, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, rev5));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[1].ok, false);
+    const rev5Token = h.calls[1].body.attributes.alert_token;
+    assert.equal(rev5Token, `${t1}-1`);
+
+    // Out-of-order older non-actionable rev4 is ignored for revocation (no rollback yet).
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const staleReadRev4 = makeQaDoc({
+      alertRevision: 4,
+      updatedAt: t2,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t2, revision: 2, updatedAt: t2 })],
+    });
+    h.upsert(withQa(officialWaiting, staleReadRev4));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    assert.ok(h.timers.pendingDelays().includes(3000));
+
+    // Genuine read at rev5 (>= expected pending generation 5, valid, actionable=false) withdraws.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    const readRev5 = makeQaDoc({
+      alertRevision: 5,
+      updatedAt: t3,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t3, revision: 3, updatedAt: t3 })],
+    });
+    h.upsert(withQa(officialWaiting, readRev5));
+    await settle();
+    assert.equal(h.calls.length, 2, 'withdrawing rev5 pending source sends nothing');
+    assert.ok(h.timers.pendingDelays().includes(3000));
+
+    h.setNow(t3 + 3000);
+    h.timers.fireTimeout(3000);
+    await settle();
+    assert.equal(h.calls.length, 3);
+    const retry = h.calls[2].body;
+    assert.equal(h.calls[2].ok, true);
+    assert.equal(retry.attributes.sessions[0].state, 'waiting', 'official approval still waiting');
+    assert.equal(retry.attributes.alert_token, '', 'genuine rev5 read rolls the pending QA token back to the previously confirmed empty token');
+    assert.notEqual(retry.attributes.alert_token, rev5Token);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts r3 in-flight: a late successful POST for a revoked QA alert never promotes the stale token to confirmed', async () => {
+  const running = fullAgent('a', 'running');
+  let releaseInFlight;
+  const inFlightGate = new Promise((resolve) => { releaseInFlight = resolve; });
+  // Call 0 boot baseline success; call 1 official approval transition success (confirmed T0);
+  // call 2 same-state QA alert stays in-flight until released; later calls succeed normally.
+  const h = harness([running], {
+    respond: async (_call, index) => {
+      if (index === 2) {
+        await inFlightGate;
+        return { ok: true, status: 200 };
+      }
+      return { ok: true, status: 200 };
+    },
+  });
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t0 = NOW + 1000;
+    h.setNow(t0);
+    const officialWaiting = { ...running, pendingPermissions: [{ id: 'p' }] };
+    h.upsert(officialWaiting);
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const confirmedToken = h.calls[1].body.attributes.alert_token;
+    assert.equal(confirmedToken, `${t0}-1`);
+    assert.equal(h.calls[1].ok, true);
+
+    // Same-state QA alert starts POST #2 and remains in flight (HA has not answered yet).
+    const t1 = t0 + 1000;
+    h.setNow(t1);
+    const qaDoc = makeQaDoc({ alertRevision: 1, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, qaDoc));
+    await settle();
+    assert.equal(h.calls.length, 3, 'QA alert POST is in flight');
+    const revokedToken = h.calls[2].body.attributes.alert_token;
+    assert.equal(revokedToken, `${t1}-2`);
+    assert.equal(h.calls[2].ok, undefined, 'in-flight response has not arrived yet');
+
+    // QA is read while POST #2 is still in flight: active token rolls back to confirmed T0.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const readDoc = makeQaDoc({
+      alertRevision: 1,
+      updatedAt: t2,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t2, revision: 2, updatedAt: t2 })],
+    });
+    h.upsert(withQa(officialWaiting, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 3, 'rollback itself does not start a concurrent POST');
+
+    // The stale in-flight POST finally succeeds late. It must not be promoted to confirmed because
+    // sentToken (revokedToken) !== activeAlertToken (confirmedToken after rollback).
+    releaseInFlight();
+    await settle(20);
+    assert.equal(h.calls.length, 3, 'late stale success does not trigger a new POST by itself');
+
+    // Observe the authoritative active/confirmed token through the next ordinary snapshot.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    h.upsert(withQa({ ...officialWaiting, title: 'Renamed after late stale success' }, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 3);
+    assert.ok(h.timers.pendingDelays().includes(DEBOUNCE_MS));
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 4);
+    const next = h.calls[3].body;
+    assert.equal(h.calls[3].ok, true);
+    assert.equal(next.attributes.sessions[0].state, 'waiting', 'official approval still waiting');
+    assert.equal(next.attributes.alert_token, confirmedToken, 'late success of revoked token must never resurrect or confirm it');
+    assert.notEqual(next.attributes.alert_token, revokedToken);
+    assert.deepEqual(h.timers.pendingDelays(), []);
+  } finally {
+    releaseInFlight();
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
 test('R146 alerts: new QA generation while already waiting emits a fresh token in 0ms even though the state stays waiting', async () => {
   const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
   const h = harness([officialWaiting]);
