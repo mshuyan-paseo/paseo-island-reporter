@@ -16,7 +16,8 @@ import { pendingChoicesSummary } from "./pending-choices.ts";
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
 const VALID_AGENT_STATUSES: readonly string[] = ["running", "initializing", "idle", "error", "closed"];
-export const DEBOUNCE_MS = 1000;
+/** R129: ordinary non-alert snapshot debounce (alerts remain 0ms via flushImmediately). */
+export const DEBOUNCE_MS = 400;
 export const HEARTBEAT_MS = 60_000;
 export const FALLBACK_TICK_MS = 45_000;
 export const SNAPSHOT_RETRY_DELAYS_MS = [3_000, 8_000, 15_000] as const;
@@ -138,6 +139,8 @@ export function createReporter(deps: ReporterDeps) {
   let tickTimer: unknown = null;
   /** R50: single instance-level timer targeting the earliest pending choice-card expiry. */
   let choicesExpiryTimer: unknown = null;
+  /** R129: single instance-level timer targeting the earliest resumed-completed settle deadline. */
+  let resumedSettleTimer: unknown = null;
   let nextResubAt = 0;
   let resubDelay = 5000;
   let warnedDisabled = false;
@@ -322,6 +325,13 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
+  function clearResumedSettleTimer(): void {
+    if (resumedSettleTimer !== null) {
+      timers.clearTimeout(resumedSettleTimer);
+      resumedSettleTimer = null;
+    }
+  }
+
   /**
    * R50: scan the current agents for the earliest pending choice-card deadline across all
    * top-level main sessions. Child/background/archived/closed sessions yield zero through
@@ -369,6 +379,27 @@ export function createReporter(deps: ReporterDeps) {
     }, delay);
   }
 
+  /**
+   * R129: (re)arm the one lightweight timer for the earliest closed-main resurrection still in its
+   * settle window. Called after every recompute with the same `atNow` clock sample used by
+   * SessionTracker, so an early host callback re-arms for the exact remaining time instead of
+   * dropping the reveal. The delay obeys the same 32-bit-safe chunk bound as choice-card expiry.
+   * At due time recompute(true) silently reveals still-unread sessions or clears a now-read one;
+   * read/re-sleep/archive/delete already cancelled this timer during their own recompute.
+   */
+  function scheduleResumedSettle(atNow: number, earliestRevealAt: number | null): void {
+    clearResumedSettleTimer();
+    if (stopped || earliestRevealAt === null) return;
+    const remaining = earliestRevealAt - atNow;
+    if (!Number.isFinite(remaining)) return;
+    const delay = Math.max(1, Math.min(remaining, CHOICES_EXPIRY_MAX_DELAY_MS));
+    resumedSettleTimer = timers.setTimeout(() => {
+      resumedSettleTimer = null;
+      if (stopped) return;
+      recompute(true);
+    }, delay);
+  }
+
   function scheduleSnapshot(): void {
     clearSnapshotRetry();
     snapshotRetryAttempt = 0;
@@ -412,6 +443,7 @@ export function createReporter(deps: ReporterDeps) {
       }
     }
     scheduleChoicesExpiry(atNow);
+    scheduleResumedSettle(atNow, result.earliestResumedRevealAt);
     if (!canReport() && !warnedDisabled) {
       warnedDisabled = true;
       log("Reporting idle: enabled/haUrl/haToken/serverId not all set");
@@ -793,6 +825,7 @@ export function createReporter(deps: ReporterDeps) {
     activeStart = (async () => {
       firstListSucceeded = false; // G1-10: every start begins with no known count
       clearChoicesExpiryTimer();
+      clearResumedSettleTimer();
       serverId = await readServerId();
       slug = serverId ? hostSlug(serverId) : "";
       reporterId = deps.reporterServerId?.trim() || serverId;
@@ -828,6 +861,7 @@ export function createReporter(deps: ReporterDeps) {
     removeSettingsListener();
     clearConnectRetry();
     clearChoicesExpiryTimer();
+    clearResumedSettleTimer();
     clearSnapshotRetry();
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);
     if (heartbeatTimer !== null) timers.clearInterval(heartbeatTimer);

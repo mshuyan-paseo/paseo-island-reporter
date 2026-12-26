@@ -378,7 +378,7 @@ test('alert transition cancels the pending debounce and posts a single snapshot 
   h.reporter.stop();
 });
 
-test('non-alert changes (running add/remove and completed->idle read) keep the 1s debounce and the confirmed token', async () => {
+test('non-alert changes (running add/remove and completed->idle read) keep the 400ms debounce and the confirmed token', async () => {
   const h = harness([running('a')]);
   await h.reporter.start();
   h.timers.flushTimeouts();

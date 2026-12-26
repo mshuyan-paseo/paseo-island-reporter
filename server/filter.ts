@@ -10,15 +10,23 @@ export const PARENT_SERVER_LABEL = "paseo.parent-server-id";
  * Children are never shown regardless of how/where created (local or cross-host). A main session
  * is a non-child that is also not background, not archived, not closed.
  */
-export function isMainSession(agent: AgentLike): boolean {
+export function isMainCandidateIgnoringClosed(agent: AgentLike): boolean {
   if (agent.parentAgentId) return false;
   const labels = agent.labels ?? {};
   if (Object.hasOwn(labels, PARENT_AGENT_LABEL)) return false;
   if (Object.hasOwn(labels, PARENT_SERVER_LABEL)) return false;
   if (agent.background === true) return false;
   if (agent.archivedAt) return false;
-  if (agent.status === "closed") return false;
   return true;
+}
+
+/**
+ * R129: single source of truth for main-session membership. `isMainCandidateIgnoringClosed` keeps
+ * every exclusion except lifecycle `closed` so SessionTracker can observe an asleep main session
+ * and recognise its later resurrection; the public main filter still excludes closed sessions.
+ */
+export function isMainSession(agent: AgentLike): boolean {
+  return isMainCandidateIgnoringClosed(agent) && agent.status !== "closed";
 }
 
 /**

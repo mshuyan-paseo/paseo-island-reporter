@@ -510,7 +510,7 @@ test('R50 timer: real timer expiry with no new events recomputes and reports exi
     const expiryTimer = armedTimeouts[0];
     assert.ok(expiryTimer.ms > 0 && expiryTimer.ms <= 180, `expiry timeout armed for the remaining card lifetime (got ${expiryTimer.ms}ms)`);
 
-    // Only the real expiry timer can produce the next report (heartbeat is 60s, debounce 1s).
+    // Only the real expiry timer can produce the next report (heartbeat is 60s, ordinary debounce 400ms).
     // The observation budget is deliberately load-tolerant: host CPU contention may deschedule this
     // process, which delays the test's polling but must not be mistaken for a late production report.
     // Promptness is asserted causally below from the timer callback that actually emitted the POST.
@@ -526,7 +526,7 @@ test('R50 timer: real timer expiry with no new events recomputes and reports exi
     assert.ok(expiryCall.at >= expiresAt, 'reported only after the card actually expired');
     // Causal promptness: the second POST was started synchronously inside a real timeout callback
     // whose delay is bounded by this card's remaining lifetime. It therefore came from the expiry
-    // timer itself, not from the 1s debounce, the 3s/8s/15s snapshot retry or the 60s heartbeat interval.
+    // timer itself, not from the 400ms ordinary debounce, the 3s/8s/15s snapshot retry or the 60s heartbeat interval.
     assert.ok(expiryCall.timer !== null && expiryCall.timer.kind === 'timeout', `expiry report must be emitted from an expiry timeout callback (got ${JSON.stringify(expiryCall.timer)})`);
     assert.ok(expiryCall.timer.ms > 0 && expiryCall.timer.ms <= expiryTimer.ms, `expiry callback delay ${expiryCall.timer.ms}ms must stay within the armed expiry remainder ${expiryTimer.ms}ms`);
     assert.equal(timers.pendingTimeouts(), 0, 'the expiry timeout is not re-armed after the card expired');
