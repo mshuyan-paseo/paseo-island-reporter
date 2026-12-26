@@ -2,7 +2,7 @@
 
 把本机 Paseo 主会话的实时状态上报到 Home Assistant，供 iPhone 灵动岛汇总显示。插件只观察主会话；跨主机汇总、显示拼装与推送全部由 Home Assistant 侧完成。可选地，插件可经本机守护进程的主机路由代其他主机上报（relayHosts），写入被代报主机原有的传感器，供其网络出口受限时代为送达 HA。
 
-### Unreleased
+### v0.2.1（2026-12-27）
 
 - **R165（跨主机执行会话 242-island-r165）接入全软件统一六档会话状态机共享模块，为发版 `v0.2.1` 做好准备**：隔离克隆基线 `origin/main == origin/dev == v0.2.0^{commit} == e27fc5ff4b5ec2de962b0e493f91fbc83657613d`，分支 `feat/r165-unified-session-state-machine`；版本保持 `0.2.0`，`package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/`shared/private-text-redaction.ts`/`tests/fixtures/path-redaction-vectors.json` 零改动，不新增依赖，不发版、不安装或重载插件、不重启 Paseo。
   - **共享内核**：`shared/session-state-machine.ts` 由 `scripts main 72be8c3f` 已晋升模板逐字节 LF 拷贝（17,799 字节、`CR=0`、SHA-256 `32005c5b2619c83ff67d5f3b76ed184888943bcd0f3bb1f87bae632cdb3da7b7`），与 `remote-workspaces-sidebar` 共用同一套 `deriveUnifiedSessionState`、`projectUnifiedStateForIsland`、`isChildSessionSignals`、`aggregateUnifiedSessionState`、`UNIFIED_SESSION_STATE_PRIORITY` 六档内核。
