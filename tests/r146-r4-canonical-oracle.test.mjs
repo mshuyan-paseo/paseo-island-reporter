@@ -7,6 +7,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readWorkbenchReview } from '../server/session-workbench-review.ts';
 import { classifyState } from '../server/classify.ts';
 import {
+  CHOICES_KEY,
+  QA_ANSWERS_KEY,
   QA_KEY,
   blueTopic,
   mainAgent,
@@ -21,9 +23,9 @@ import {
  *
  * The read-only session-workbench checkout is supplied ONLY through the optional external
  * SESSION_WORKBENCH_ROOT env var (never hard-coded or committed). When it points at the real
- * R145 `feat/r145-qa-v3-panel` source, the 17 vectors / 34 cases in its canonical fixture and the
- * live `projectQaReview` implementation are exercised directly. Without it these oracle tests
- * skip honestly; all producer-side R146 tests remain independent.
+ * R145 `feat/r145-qa-v3-panel` source, the latest r2 canonical fixture (25 vectors / 42 cases +
+ * 4 legacy samples) and the live `projectQaReview` / summarize helpers are exercised directly.
+ * Without it these oracle tests skip honestly; all producer-side R146 tests remain independent.
  */
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SW_ROOT = process.env.SESSION_WORKBENCH_ROOT
@@ -31,8 +33,15 @@ const SW_ROOT = process.env.SESSION_WORKBENCH_ROOT
   : resolve(HERE, '../../session-workbench');
 const SW_QA_CONTRACT = join(SW_ROOT, 'shared', 'qa-contract.ts');
 const SW_CANONICAL_FIXTURE = join(SW_ROOT, 'tests', 'fixtures', 'qa-canonical-vectors.json');
+const SW_CHOICES = join(SW_ROOT, 'shared', 'choices.ts');
+const SW_QA_ANSWERS = join(SW_ROOT, 'shared', 'qa-answers.ts');
 const sw = existsSync(SW_QA_CONTRACT) && existsSync(SW_CANONICAL_FIXTURE)
-  ? { ...(await import(pathToFileURL(SW_QA_CONTRACT).href)), fixture: JSON.parse(readFileSync(SW_CANONICAL_FIXTURE, 'utf8')) }
+  ? {
+    ...(await import(pathToFileURL(SW_QA_CONTRACT).href)),
+    fixture: JSON.parse(readFileSync(SW_CANONICAL_FIXTURE, 'utf8')),
+    choices: existsSync(SW_CHOICES) ? await import(pathToFileURL(SW_CHOICES).href) : null,
+    qaAnswers: existsSync(SW_QA_ANSWERS) ? await import(pathToFileURL(SW_QA_ANSWERS).href) : null,
+  }
   : null;
 
 function requireSw(t) {
@@ -72,22 +81,25 @@ function assertInvalid(review, label) {
   assert.equal(review.earliestExpiresAt, null, `${label}: no expiry`);
 }
 
-test('R146 review r4 R3-02/R3-03: real R145 canonical fixture digest and 34/34 projectQaReview cases match exactly', async (t) => {
+test('R146 review r145-r2 oracle: real R145 canonical digest and all 25 vectors (42 cases) match projectQaReview exactly', async (t) => {
   if (!requireSw(t)) return;
   const fixture = sw.fixture;
   const { digest, ...payload } = fixture;
   const recomputed = 'sha256:' + createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
   assert.equal(recomputed, digest, 'canonical fixture digest verified before using it as oracle');
+  assert.equal(digest, 'sha256:f0a507ff2e7f5dd1b3aa9ae8e81ab271a5c92da2e696a0abc4f3d03922161228', 'locked to real R145 feat/r145-qa-v3-panel r2 ffd733b3 canonical digest');
   assert.equal(fixture.schemaVersion, 1);
   assert.equal(fixture.qaMetadataKey, QA_KEY);
-  assert.equal(fixture.vectors.length, 17);
-  assert.equal(fixture.vectors.reduce((sum, vector) => sum + vector.cases.length, 0), 34);
+  assert.equal(fixture.vectors.length, 25);
+  assert.equal(fixture.limits.maxAwaitingCardsPerTopic, 8, 'real R145 r2 D9 increased per-topic awaiting cards to 8');
+  assert.equal(fixture.vectors.reduce((sum, vector) => sum + vector.cases.length, 0), 42);
 
   let compared = 0;
   for (const vector of fixture.vectors) {
     assert.ok(vector.cases.length >= 1, `${vector.id}: has cases`);
     for (const item of vector.cases) {
       let raw = vector.raw;
+      let getterHits = 0;
       if (vector.proxy) {
         const target = vector.raw;
         raw = new Proxy(target, {
@@ -95,20 +107,66 @@ test('R146 review r4 R3-02/R3-03: real R145 canonical fixture digest and 34/34 p
           ownKeys() { throw new Error('proxy ownKeys trap'); },
         });
       }
+      if (vector.getter) {
+        const target = vector.raw;
+        raw = { ...target, get review() { getterHits += 1; return target.review; } };
+      }
+      if (vector.customPrototype) {
+        raw = Object.assign(Object.create({ inherited: true }), vector.raw);
+      }
+      if (vector.symbolKey) {
+        const withSymbol = { ...vector.raw };
+        withSymbol[Symbol('hidden')] = 1;
+        raw = withSymbol;
+      }
       // First prove the real SW oracle itself produces the fixture's expected result.
       let oracle;
       assert.doesNotThrow(() => { oracle = sw.projectQaReview(raw, EXPECTED_AGENT, item.now); }, `${vector.id}@${item.now}: real projectQaReview must not throw`);
       assert.deepEqual(oracle, item.expected, `${vector.id}@${item.now}: real R145 oracle equals fixture expected`);
+      if (vector.getter) assert.equal(getterHits, 0, `${vector.id}@${item.now}: real oracle never invokes accessor getter`);
 
       // Then our production reader, through the exact public readWorkbenchReview path, must match
       // field-for-field. Missing key maps to legacy (no QA projection => null); archived, wrong
-      // owner, malformed review, unknown keys and Proxy/throw fail closed to null as well.
+      // owner, malformed envelope/review/topics, accessor/custom prototype/Symbol, Proxy/throw and
+      // oversized documents all fail closed to null as well.
       const actual = effectiveOf(readRaw(raw, item.now, { missing: vector.id === 'missing-key' }));
       assert.deepEqual(actual, oracle, `${vector.id}@${item.now}: R146 reader must match live projectQaReview exactly`);
+      if (vector.getter) assert.equal(getterHits, 0, `${vector.id}@${item.now}: R146 descriptor-only reader never invokes accessor getter`);
       compared += 1;
     }
   }
-  assert.equal(compared, 34, 'all 34 canonical cases exercised');
+  assert.equal(compared, 42, 'all 42 cases across 25 vectors exercised');
+});
+
+test('R146 review r145-r2 legacy oracle: all 4 canonical legacy samples match live helpers and absent-key fallback', async (t) => {
+  if (!requireSw(t)) return;
+  const samples = sw.fixture.legacySamples;
+  assert.equal(samples.length, 4);
+  assert.ok(sw.choices && typeof sw.choices.summarizePendingChoices === 'function', 'real R145 choices helper loaded');
+  assert.ok(sw.qaAnswers && typeof sw.qaAnswers.summarizeQaAnswers === 'function', 'real R145 qa-answers helper loaded');
+  for (const sample of samples) {
+    // Real old helpers are the oracle for these frozen legacy samples.
+    const choicesWaiting = sample.choicesDoc
+      ? sw.choices.summarizePendingChoices(sample.choicesDoc, sample.now, EXPECTED_AGENT).count > 0
+      : false;
+    const qaAnswersUnread = sample.qaAnswersDoc
+      ? sw.qaAnswers.summarizeQaAnswers(sample.qaAnswersDoc, EXPECTED_AGENT).unreadCount > 0
+      : false;
+    assert.deepEqual({ choicesWaiting, qaAnswersUnread }, sample.expected, `${sample.id}: real legacy helpers equal fixture expected`);
+
+    // New QA key completely absent: R146 reads only these frozen legacy documents.
+    const metadata = {};
+    if (sample.choicesDoc) metadata[CHOICES_KEY] = sample.choicesDoc;
+    if (sample.qaAnswersDoc) metadata[QA_ANSWERS_KEY] = sample.qaAnswersDoc;
+    const review = readWorkbenchReview(mainAgent({ id: EXPECTED_AGENT, status: 'idle', metadata }), sample.now);
+    assert.equal(review.source, 'legacy', `${sample.id}: absent new key follows legacy path`);
+    assert.equal(review.alertRevision, null, `${sample.id}: legacy has no alertRevision`);
+    assert.deepEqual({
+      choicesWaiting: review.pendingCount > 0,
+      qaAnswersUnread: review.unreadCount > 0,
+    }, sample.expected, `${sample.id}: R146 legacy projection matches real fixture sample`);
+    assert.equal(review.actionable, sample.expected.choicesWaiting || sample.expected.qaAnswersUnread, `${sample.id}: actionable iff either legacy source awaits`);
+  }
 });
 
 test('R146 review r4 R3-02: review arithmetic, review/topics consistency and forged items fail closed', async () => {

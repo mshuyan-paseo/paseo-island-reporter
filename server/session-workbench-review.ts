@@ -64,6 +64,8 @@ const MAX_QA_TOPICS = 40;
 const MAX_QA_SETTLED_TOPICS = 10;
 const MAX_QA_REVIEW_ITEMS = 40;
 const MAX_QA_NEXT_SEQ = 999_999_999;
+/** R145 r2 D9 (ffd733b3): choices per-turn cap and per-topic awaiting.cardIds cap unified at 8. */
+const MAX_QA_AWAITING_CARDS = 8;
 /** R145 QA_LIMITS.maxMetadataBytes = 64 KiB UTF-8 JSON bytes (inclusive boundary). */
 const MAX_QA_DOC_BYTES = 64 * 1024;
 
@@ -386,7 +388,7 @@ function parseQaReview(raw: unknown): ParsedQaReview | null {
 function parseQaAwaiting(raw: unknown, topicUpdatedAt: number): ParsedQaAwaiting | null {
   if (!isPlainRecord(raw)) return null;
   const rawCardIds = ownData(raw, "cardIds");
-  const cardIds = readStrictArray(rawCardIds, 4, 1);
+  const cardIds = readStrictArray(rawCardIds, MAX_QA_AWAITING_CARDS, 1);
   if (cardIds === null) return null;
   const seen = new Set<string>();
   const parsedCardIds: string[] = [];

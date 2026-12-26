@@ -548,7 +548,7 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
     add(`topic awaiting ${JSON.stringify(value)}`, (d) => { d.topics['qa-1'].awaiting = value; });
   }
   add('topic awaiting unknown key', (d) => { d.topics['qa-1'].awaiting.extra = 1; });
-  for (const cardIds of [[], ['c-0'], ['c-01'], ['c-1x'], ['c-1', 'c-1'], ['c-1', 'c-2', 'c-3', 'c-4', 'c-5'], [1]]) {
+  for (const cardIds of [[], ['c-0'], ['c-01'], ['c-1x'], ['c-1', 'c-1'], ['c-1', 'c-2', 'c-3', 'c-4', 'c-5', 'c-6', 'c-7', 'c-8', 'c-9'], [1]]) {
     add(`topic awaiting cardIds ${JSON.stringify(cardIds)}`, (d) => { d.topics['qa-1'].awaiting.cardIds = cardIds; });
   }
   for (const value of [-1, 1.5, '1', null, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
@@ -586,9 +586,9 @@ test('R146 review: new v1 topic schema is structurally validated (strict keys, b
     assert.equal(classify.classifyState(withQa(running, doc), undefined, NOW), 'running', `topic schema ${label} never elevates`);
   }
 
-  // Accepted legal shapes: 4 unique cards, 8 unique turns, 64 bindings, null lastAssistant when read.
+  // Accepted legal shapes (R145 r2 D9): 8 unique awaiting cards, 8 unique turns, 64 bindings, null lastAssistant when read.
   const rich = base();
-  rich.topics['qa-1'].awaiting.cardIds = ['c-1', 'c-2', 'c-3', 'c-4'];
+  rich.topics['qa-1'].awaiting.cardIds = ['c-1', 'c-2', 'c-3', 'c-4', 'c-5', 'c-6', 'c-7', 'c-8'];
   rich.topics['qa-1'].turnIds = [...Array.from({ length: 7 }, (_, i) => `turn-${i + 1}`), ' turn with leading and trailing spaces '];
   rich.topics['qa-1'].lastAssistantTurnId = '  turn-8  ';
   rich.topics['qa-1'].cardBindings = Array.from({ length: 64 }, (_, i) => ({ ...validBinding, cardId: `c-${i + 1}`, callId: `call_${i}` }));
