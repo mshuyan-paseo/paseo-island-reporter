@@ -11,7 +11,7 @@ import { buildSnapshotAttributes } from "./payload.ts";
 import { hostSlug } from "./slug.ts";
 import { SessionTracker } from "./transitions.ts";
 import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
-import { pendingChoicesSummary } from "./pending-choices.ts";
+import { readWorkbenchReview } from "./session-workbench-review.ts";
 
 const PAGE_LIMIT = 200;
 const MAX_PAGES = 50;
@@ -137,8 +137,8 @@ export function createReporter(deps: ReporterDeps) {
   let connectAttempt = 0;
   let heartbeatTimer: unknown = null;
   let tickTimer: unknown = null;
-  /** R50: single instance-level timer targeting the earliest pending choice-card expiry. */
-  let choicesExpiryTimer: unknown = null;
+  /** R50/R146: single instance-level timer targeting the earliest still-valid orange review expiry. */
+  let reviewExpiryTimer: unknown = null;
   /** R129: single instance-level timer targeting the earliest resumed-completed settle deadline. */
   let resumedSettleTimer: unknown = null;
   let nextResubAt = 0;
@@ -318,10 +318,10 @@ export function createReporter(deps: ReporterDeps) {
     }
   }
 
-  function clearChoicesExpiryTimer(): void {
-    if (choicesExpiryTimer !== null) {
-      timers.clearTimeout(choicesExpiryTimer);
-      choicesExpiryTimer = null;
+  function clearReviewExpiryTimer(): void {
+    if (reviewExpiryTimer !== null) {
+      timers.clearTimeout(reviewExpiryTimer);
+      reviewExpiryTimer = null;
     }
   }
 
@@ -333,44 +333,51 @@ export function createReporter(deps: ReporterDeps) {
   }
 
   /**
-   * R50: scan the current agents for the earliest pending choice-card deadline across all
-   * top-level main sessions. Child/background/archived/closed sessions yield zero through
-   * pendingChoicesSummary, so they never arm the timer. Both the local reporter and every relayed
-   * reporter share this same instance-level path (their agents come from full snapshots carrying
-   * metadata).
+   * R146 (unifies R50 orange choices + new `session-workbench-qa` v1 review): scan the current
+   * agents for the earliest still-effective orange `awaitingExpiresAt` across all top-level main
+   * sessions at the exact sample `atNow`. Children/background/archived/closed, malformed/foreign/
+   * proxied documents, authoritative empty reviews and pure-blue unread replies all yield null,
+   * so they never arm the timer. Legacy R143 choices keep their expiry only while the new QA key
+   * is completely absent. Both the local reporter and every relayed reporter share this same
+   * instance-level path (their agents come from full snapshots carrying metadata).
    */
-  function earliestPendingChoicesExpiry(atNow: number): number | null {
+  function earliestPendingReviewExpiry(atNow: number): number | null {
     let earliest: number | null = null;
     for (const agent of agents.values()) {
-      const summary = pendingChoicesSummary(agent, atNow);
-      if (summary.count === 0 || summary.earliestExpiresAt === null) continue;
-      if (earliest === null || summary.earliestExpiresAt < earliest) earliest = summary.earliestExpiresAt;
+      let review: ReturnType<typeof readWorkbenchReview>;
+      try {
+        review = readWorkbenchReview(agent, atNow);
+      } catch {
+        continue; // readWorkbenchReview never throws; defense in depth for hostile values.
+      }
+      if (review.earliestExpiresAt === null) continue;
+      if (earliest === null || review.earliestExpiresAt < earliest) earliest = review.earliestExpiresAt;
     }
     return earliest;
   }
 
   /**
-   * R50: (re)arm the one lightweight timer for the earliest active card expiry. Called after every
-   * recompute so new cards, submissions, withdrawals, removals and deadline changes refresh or
-   * clear it. The delay is bounded to CHOICES_EXPIRY_MAX_DELAY_MS; a chunk that fires while
-   * cards are still pending simply recomputes and re-arms for the remaining time.
+   * R146: (re)arm the one lightweight timer for the earliest pending review expiry. Called after
+   * every recompute so new documents, reads/submissions, removals and deadline changes refresh or
+   * clear it. The delay is bounded to CHOICES_EXPIRY_MAX_DELAY_MS; a chunk that fires while a
+   * review is still orange simply recomputes and re-arms for the remaining time.
    *
    * `atNow` must be the exact clock sample that the caller used to classify the sessions. Reading
-   * the clock again here could cross a card's `expiresAt` between classification (still pending)
-   * and scheduling (no pending card left): the live timer would be cleared and never re-armed,
+   * the clock again here could cross an `awaitingExpiresAt` between classification (still pending)
+   * and scheduling (no pending review left): the live timer would be cleared and never re-armed,
    * leaving the orange waiting state stuck until the next external event or heartbeat. One sample
    * makes "classified as pending" and "timer armed for it" mutually consistent.
    */
-  function scheduleChoicesExpiry(atNow: number): void {
-    clearChoicesExpiryTimer();
+  function scheduleReviewExpiry(atNow: number): void {
+    clearReviewExpiryTimer();
     if (stopped) return;
-    const earliest = earliestPendingChoicesExpiry(atNow);
+    const earliest = earliestPendingReviewExpiry(atNow);
     if (earliest === null) return;
     const remaining = earliest - atNow;
     if (!Number.isFinite(remaining)) return;
     const delay = Math.max(1, Math.min(remaining, CHOICES_EXPIRY_MAX_DELAY_MS));
-    choicesExpiryTimer = timers.setTimeout(() => {
-      choicesExpiryTimer = null;
+    reviewExpiryTimer = timers.setTimeout(() => {
+      reviewExpiryTimer = null;
       if (stopped) return;
       // Deadline (or a bounded chunk) reached with no agent_update required: recompute at the
       // current time and, when the visible state changed, report it immediately instead of
@@ -430,8 +437,14 @@ export function createReporter(deps: ReporterDeps) {
     const atNow = now();
     const result = tracker.reconcile([...agents.values()], atNow, serverId || undefined);
     currentSessions = result.sessions;
-    if (result.transitions.length > 0) {
+    // R146: a transition into an alert state OR a new actionable QA alertRevision on a session that
+    // was already waiting both mint one fresh token and flush immediately (0ms, cancelling the
+    // ordinary 400ms debounce). One reconcile yields at most one token/POST regardless of how many
+    // agents/sources changed; an agent whose state actually changed is only in `transitions`.
+    const reviewAlerts = result.reviewAlerts ?? [];
+    if (result.transitions.length > 0 || reviewAlerts.length > 0) {
       for (const t of result.transitions) pendingAlertSources.set(t.agent_id, t.to);
+      for (const alert of reviewAlerts) pendingAlertSources.set(alert.agent_id, "waiting");
       activeAlertToken = `${atNow}-${++alertSeq}`;
       prunePendingAlerts();
       flushImmediately();
@@ -442,7 +455,7 @@ export function createReporter(deps: ReporterDeps) {
         else scheduleSnapshot();
       }
     }
-    scheduleChoicesExpiry(atNow);
+    scheduleReviewExpiry(atNow);
     scheduleResumedSettle(atNow, result.earliestResumedRevealAt);
     if (!canReport() && !warnedDisabled) {
       warnedDisabled = true;
@@ -824,7 +837,7 @@ export function createReporter(deps: ReporterDeps) {
   function start(): Promise<void> {
     activeStart = (async () => {
       firstListSucceeded = false; // G1-10: every start begins with no known count
-      clearChoicesExpiryTimer();
+      clearReviewExpiryTimer();
       clearResumedSettleTimer();
       serverId = await readServerId();
       slug = serverId ? hostSlug(serverId) : "";
@@ -860,7 +873,7 @@ export function createReporter(deps: ReporterDeps) {
     firstListSucceeded = false; // G1-10: stop drops the known-count gate with the rest of the state
     removeSettingsListener();
     clearConnectRetry();
-    clearChoicesExpiryTimer();
+    clearReviewExpiryTimer();
     clearResumedSettleTimer();
     clearSnapshotRetry();
     if (debounceTimer !== null) timers.clearTimeout(debounceTimer);

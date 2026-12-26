@@ -1,0 +1,745 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as reporterMod from '../server/reporter.ts';
+import * as relayManagerMod from '../server/relay-manager.ts';
+import { withFullSnapshot } from './helpers/full-snapshot.mjs';
+import {
+  CHOICES_KEY,
+  NOW,
+  QA_KEY,
+  blueTopic,
+  clone,
+  legacyChoicesDoc,
+  makeQaDoc,
+  orangeTopic,
+  qaTopic,
+  withMeta,
+  withQa as attachQa,
+} from './helpers/r146-qa-fixture.mjs';
+
+/**
+ * R146 alertRevision delivery semantics through the real createReporter / SessionTracker path:
+ * boot baseline never replays history; a new valid actionable generation while the session is
+ * already waiting refreshes activeAlertToken and flushes in 0ms (cancelling the ordinary debounce);
+ * ordinary read/submit/expiry/heartbeat/staging style updates never mint duplicate notifications;
+ * the unified expiry timer keeps an unread reply as waiting-blue with no vibration and otherwise
+ * restores the official state immediately. Legacy fallback keeps its old transition-only alerts.
+ */
+const { createReporter, DEBOUNCE_MS } = reporterMod;
+const { createRelayManager } = relayManagerMod;
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const settle = async (n = 12) => {
+  for (let i = 0; i < n; i += 1) await tick();
+};
+
+/** Like the R50 helper, bind a fixture QA document to its owning agent id. */
+function withQa(agent, doc) {
+  return attachQa(agent, { ...doc, agentId: agent.id });
+}
+
+function fakeTimers() {
+  const timeouts = new Map();
+  const intervals = new Map();
+  let id = 0;
+  return {
+    setTimeout(fn, ms) { const h = ++id; timeouts.set(h, { fn, ms }); return h; },
+    clearTimeout(h) { timeouts.delete(h); },
+    setInterval(fn, ms) { const h = ++id; intervals.set(h, { fn, ms }); return h; },
+    clearInterval(h) { intervals.delete(h); },
+    fireTimeout(ms) {
+      const fns = [];
+      for (const [h, timer] of [...timeouts.entries()]) {
+        if (timer.ms === ms) { timeouts.delete(h); fns.push(timer.fn); }
+      }
+      for (const fn of fns) fn();
+    },
+    pendingTimeouts: () => timeouts.size,
+    pendingDelays: () => [...timeouts.values()].map((timer) => timer.ms),
+    pendingIntervals: () => [...intervals.values()].map((interval) => interval.ms),
+  };
+}
+
+function fakeSettings(values) {
+  let current = { status: 'ready', revision: 'r1', values };
+  const listeners = new Set();
+  return {
+    read: async () => current,
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    set(next) { current = { status: 'ready', revision: 'r2', values: next }; [...listeners].forEach((fn) => fn(current)); },
+  };
+}
+
+const fullAgent = (id, status, over = {}) => withFullSnapshot({ id, title: id, status, labels: {}, pendingPermissions: [], ...over });
+
+function harness(initialAgents, options = {}) {
+  let agents = initialAgents;
+  let observer = null;
+  const calls = [];
+  const logs = [];
+  const timers = options.timers ?? fakeTimers();
+  let fixedNow = options.nowMs ?? NOW;
+  const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'company-pc', relayHosts: '' });
+  const entries = () => agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
+  const pageInfo = () => ({ hasMore: false, nextCursor: null, prevCursor: null });
+  const daemon = {
+    api: {
+      agents: {
+        list: async (listOpts) => {
+          if (listOpts && listOpts.subscribe) {
+            return {
+              entries: entries(),
+              pageInfo: pageInfo(),
+              subscriptionId: 'sub_r146',
+              subscription: {
+                subscriptionId: 'sub_r146',
+                subscribe(o) { observer = o; o.snapshot({ entries: entries(), pageInfo: pageInfo(), subscriptionId: 'sub_r146' }); return () => {}; },
+                release: async () => {},
+              },
+            };
+          }
+          return { entries: entries(), pageInfo: pageInfo() };
+        },
+      },
+    },
+    close: async () => {},
+  };
+  const reporter = createReporter({
+    settings,
+    log: (message) => logs.push(message),
+    connect: async () => daemon,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, body: JSON.parse(init.body) });
+      return { ok: true, status: 200 };
+    },
+    timers,
+    now: () => fixedNow,
+    readServerId: async () => 'srv_R146',
+  });
+  return {
+    reporter, settings, timers, calls, logs,
+    setAgents(next) { agents = next; },
+    setNow(ms) { fixedNow = ms; },
+    upsert(a) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: a } }); },
+    remove(agentId) { observer.update({ type: 'agent_update', payload: { kind: 'remove', agentId } }); },
+  };
+}
+
+function lastSession(call) {
+  return call.body.attributes.sessions.at(-1);
+}
+
+function relayHarness(initialAgents, options = {}) {
+  let agents = initialAgents;
+  let observer = null;
+  const timers = options.timers ?? fakeTimers();
+  const calls = [];
+  const logs = [];
+  let nowMs = options.nowMs ?? NOW;
+  const settings = fakeSettings({ enabled: true, haUrl: 'https://ha.example/', haToken: 'tok', hostLabel: 'company-pc', relayHosts: 'srv_TARGET=cage' });
+  const entries = () => agents.map((a) => ({ agent: withFullSnapshot(a), project: null }));
+  const pageInfo = () => ({ hasMore: false, nextCursor: null, prevCursor: null });
+  const remoteDaemon = {
+    api: {
+      agents: {
+        list: async (listOpts) => {
+          if (listOpts && listOpts.subscribe) {
+            return {
+              entries: entries(),
+              pageInfo: pageInfo(),
+              subscriptionId: 'sub_r146_relay',
+              subscription: {
+                subscriptionId: 'sub_r146_relay',
+                subscribe(o) { observer = o; o.snapshot({ entries: entries(), pageInfo: pageInfo(), subscriptionId: 'sub_r146_relay' }); return () => {}; },
+                release: async () => {},
+              },
+            };
+          }
+          return { entries: entries(), pageInfo: pageInfo() };
+        },
+      },
+    },
+    close: async () => {},
+  };
+  const manager = createRelayManager({
+    settings,
+    log: (message) => logs.push(message),
+    connectRouted: async () => remoteDaemon,
+    readLocalServerIdImpl: async () => 'srv_WRITER',
+    createReporterImpl: (deps) => createReporter({
+      ...deps,
+      timers,
+      now: () => nowMs,
+      fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; },
+    }),
+  });
+  return {
+    manager, settings, timers, calls, logs,
+    setNow(ms) { nowMs = ms; },
+    remoteUpsert(a) { observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent: withFullSnapshot(a) } }); },
+  };
+}
+
+test('R146 alerts: boot baseline records the current alertRevision without replaying historical QA notifications', async () => {
+  const doc = makeQaDoc({ alertRevision: 5, updatedAt: NOW, topics: [orangeTopic('qa-1', NOW + 5000)] });
+  const h = harness([withQa(fullAgent('a', 'running'), doc)]);
+  try {
+    await h.reporter.start();
+    assert.equal(h.calls.length, 0, 'no 0ms historical alert during boot');
+    assert.deepEqual(h.timers.pendingDelays().sort((a, b) => a - b), [DEBOUNCE_MS, 5000], 'boot baseline is an ordinary debounced snapshot plus expiry timer');
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    const boot = h.calls[0].body;
+    assert.equal(boot.state, '1');
+    assert.equal(boot.attributes.sessions[0].state, 'waiting');
+    assert.equal(boot.attributes.alert_token, '', 'historical alertRevision is baselined, not replayed');
+    assert.equal(h.timers.pendingDelays().includes(400), false);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: new QA generation while already waiting emits a fresh token in 0ms even though the state stays waiting', async () => {
+  const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
+  const h = harness([officialWaiting]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'waiting');
+    assert.equal(h.calls[0].body.attributes.alert_token, '');
+
+    // 1) Already waiting because of an official permission prompt: the first actionable QA doc is a
+    //    same-state generation increase and must still alert immediately.
+    const t1 = NOW + 1000;
+    const expires = t1 + 10_000;
+    h.setNow(t1);
+    const doc1 = makeQaDoc({ alertRevision: 1, updatedAt: t1, topics: [orangeTopic('qa-1', expires, { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, doc1));
+    await settle();
+    assert.equal(h.calls.length, 2, 'same-state waiting refresh flushes immediately (no 400ms debounce)');
+    const token1 = h.calls[1].body.attributes.alert_token;
+    assert.ok(token1.length > 0 && token1 !== h.calls[0].body.attributes.alert_token, 'fresh non-empty alert_token');
+    assert.equal(token1, `${t1}-1`);
+    assert.equal(h.calls[1].body.state, '1');
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [10_000], 'ordinary debounce cancelled; only the expiry timer is armed');
+
+    // 2) Heartbeat-style update / metadata revision bump without alertRevision growth: zero duplicate.
+    const heartbeatAt = t1 + 1;
+    h.setNow(heartbeatAt);
+    const heartbeat = clone(doc1);
+    heartbeat.revision = 8;
+    heartbeat.updatedAt = heartbeatAt;
+    heartbeat.topics['qa-1'].revision = 2;
+    heartbeat.topics['qa-1'].updatedAt = heartbeatAt;
+    h.upsert(withQa(officialWaiting, heartbeat));
+    await settle();
+    assert.equal(h.calls.length, 2, 'ordinary heartbeat/updatedAt/revision change never re-vibrates');
+    assert.deepEqual(h.timers.pendingDelays(), [9999], 'expiry timer is refreshed from the same clock sample');
+
+    // 3) Same orange topic gains a new AI reply (alertRevision++): notify again even while waiting.
+    const t2 = t1 + 2;
+    h.setNow(t2);
+    const doc2 = makeQaDoc({
+      alertRevision: 2,
+      updatedAt: t2,
+      topics: [orangeTopic('qa-1', expires, { unreadAssistant: true, revision: 3, updatedAt: t2 })],
+    });
+    h.upsert(withQa(officialWaiting, doc2));
+    await settle();
+    assert.equal(h.calls.length, 3, 'new AI reply on the same pending topic alerts immediately');
+    const token2 = h.calls[2].body.attributes.alert_token;
+    assert.ok(token2.length > 0 && token2 !== token1, 'second generation gets a new token');
+    assert.equal(token2, `${t2}-2`);
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [9998]);
+
+    // 4) Orange still exists and another blue unread topic is added (counts grow): notify again.
+    const t3 = t2 + 1;
+    h.setNow(t3);
+    const doc3 = makeQaDoc({
+      alertRevision: 3,
+      updatedAt: t3,
+      topics: [
+        orangeTopic('qa-1', expires, { unreadAssistant: true, revision: 4, updatedAt: t3 }),
+        blueTopic('qa-2', { revision: 1, updatedAt: t3 }),
+      ],
+    });
+    h.upsert(withQa(officialWaiting, doc3));
+    await settle();
+    assert.equal(h.calls.length, 4, 'a newly added blue unread topic beside orange is a real generation increase');
+    const token3 = h.calls[3].body.attributes.alert_token;
+    assert.ok(token3.length > 0 && token3 !== token2, 'third generation gets a new token');
+    assert.equal(token3, `${t3}-3`);
+    assert.equal(h.calls[3].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [9997]);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: first transition into waiting from a new QA generation emits exactly one token, never a second revision token', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'running');
+    assert.equal(h.calls[0].body.attributes.alert_token, '');
+
+    const t = NOW + 1000;
+    h.setNow(t);
+    const doc = makeQaDoc({ alertRevision: 5, updatedAt: t, topics: [orangeTopic('qa-1', t + 5000, { updatedAt: t })] });
+    h.upsert(withQa(running, doc));
+    await settle();
+    assert.equal(h.calls.length, 2, 'exactly one POST for the waiting transition');
+    const snap = h.calls[1].body;
+    assert.equal(snap.state, '1');
+    assert.equal(snap.attributes.sessions[0].state, 'waiting');
+    assert.equal(snap.attributes.alert_token, `${t}-1`, 'one transition token; the generation is synced without a second increment');
+    assert.deepEqual(h.timers.pendingDelays(), [5000]);
+
+    // The very next ordinary heartbeat (same generation) must not emit anything.
+    h.setNow(t + 500);
+    h.upsert(withQa(running, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: reading a waiting review restores the official running state through debounce and never re-vibrates; a later generation alerts normally', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const orange = makeQaDoc({ alertRevision: 1, updatedAt: t1, topics: [orangeTopic('qa-1', t1 + 9000, { updatedAt: t1 })] });
+    h.upsert(withQa(running, orange));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const firstToken = h.calls[1].body.attributes.alert_token;
+    assert.ok(firstToken.length > 0);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+
+    // Mark-read: unread false / awaiting cleared / settledAt set; alertRevision deliberately unchanged.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const readTopic = qaTopic({
+      topicId: 'qa-1',
+      unreadAssistant: false,
+      awaiting: null,
+      settledAt: t2,
+      revision: 2,
+      updatedAt: t2,
+    });
+    const readDoc = makeQaDoc({ alertRevision: 1, updatedAt: t2, topics: [readTopic] });
+    assert.equal(readDoc.review.alertRevision, 1);
+    h.upsert(withQa(running, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 2, 'leaving waiting for an ordinary official state uses the 400ms debounce');
+    assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'expiry timer cleared once nothing is pending');
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 3);
+    const recovered = h.calls[2].body;
+    assert.equal(recovered.state, '1');
+    assert.equal(recovered.attributes.sessions[0].state, 'running');
+    assert.equal(recovered.attributes.alert_token, firstToken, 'no new token when a read clears waiting');
+
+    // A real later generation while running is an ordinary state transition: one new alert.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    const next = makeQaDoc({ alertRevision: 2, updatedAt: t3, topics: [blueTopic('qa-2', { updatedAt: t3 })] });
+    h.upsert(withQa(running, next));
+    await settle();
+    assert.equal(h.calls.length, 4);
+    const secondToken = h.calls[3].body.attributes.alert_token;
+    assert.ok(secondToken.length > 0 && secondToken !== firstToken);
+    assert.equal(h.calls[3].body.attributes.alert_token, `${t3}-2`);
+    assert.equal(h.calls[3].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'pure blue unread never arms an expiry timer');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: actionable=false and a removed QA key reset the generation so a fresh document alerts again while already waiting', async () => {
+  const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
+  const h = harness([officialWaiting]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'waiting');
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const rev7 = makeQaDoc({ alertRevision: 7, updatedAt: t1, topics: [orangeTopic('qa-1', t1 + 8000, { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, rev7));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const tokenA = h.calls[1].body.attributes.alert_token;
+    assert.equal(tokenA, `${t1}-1`);
+
+    // Read on the same generation: actionable=false resets last to the current generation (7), no alert.
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const readDoc = makeQaDoc({
+      alertRevision: 7,
+      updatedAt: t2,
+      topics: [qaTopic({ topicId: 'qa-1', awaiting: null, unreadAssistant: false, settledAt: t2, revision: 2, updatedAt: t2 })],
+    });
+    h.upsert(withQa(officialWaiting, readDoc));
+    await settle();
+    assert.equal(h.calls.length, 2, 'read keeps official waiting without any extra POST');
+
+    // A stale replay of the already-alerted generation is not > last (7): zero duplicate vibration.
+    const t3 = t2 + 1000;
+    h.setNow(t3);
+    h.upsert(withQa(officialWaiting, rev7));
+    await settle();
+    assert.equal(h.calls.length, 2, 'stale generation 7 is never replayed after being read');
+    assert.deepEqual(h.timers.pendingDelays(), [6000], 'the currently stored document still schedules its own orange expiry, but never re-vibrates');
+
+    // Removing the new key entirely resets the generation to 0 (the official waiting state remains).
+    const t4 = t3 + 1000;
+    h.setNow(t4);
+    h.upsert(officialWaiting);
+    await settle();
+    assert.equal(h.calls.length, 2, 'removing metadata keeps the already-reported official waiting state');
+
+    // A brand-new QA document restarting at alertRevision 1 must alert normally even though the
+    // visible state was waiting the whole time.
+    const t5 = t4 + 1000;
+    h.setNow(t5);
+    const fresh = makeQaDoc({ alertRevision: 1, updatedAt: t5, topics: [blueTopic('qa-1', { updatedAt: t5 })] });
+    h.upsert(withQa(officialWaiting, fresh));
+    await settle();
+    assert.equal(h.calls.length, 3, 'fresh document after key removal alerts immediately');
+    const tokenB = h.calls[2].body.attributes.alert_token;
+    assert.ok(tokenB.length > 0 && tokenB !== tokenA);
+    assert.equal(tokenB, `${t5}-2`);
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'pure blue never arms expiry');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: orange expiry with unreadAssistant still true stays waiting blue with no extra POST, vibration or token', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t = NOW + 1000;
+    const expires = t + 5000;
+    h.setNow(t);
+    const doc = makeQaDoc({
+      alertRevision: 2,
+      updatedAt: t,
+      topics: [orangeTopic('qa-1', expires, { unreadAssistant: true, updatedAt: t })],
+    });
+    assert.equal(doc.review.pendingCount, 1);
+    assert.equal(doc.review.unreadCount, 0, 'same topic counts only as orange while pending');
+    h.upsert(withQa(running, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const token = h.calls[1].body.attributes.alert_token;
+    assert.ok(token.length > 0);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [5000]);
+
+    // Deadline callback with no new agent_update: orange falls back to blue, still actionable waiting.
+    h.setNow(expires);
+    h.timers.fireTimeout(5000);
+    await settle();
+    assert.equal(h.calls.length, 2, 'staying waiting-blue at expiry is not a new notification');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'pure blue never re-arms the expiry timer');
+
+    // A harmless visible change (title) proves the session is still classified waiting-blue and
+    // reuses the already confirmed token without minting a new one.
+    const renamed = { ...running, title: 'Renamed main' };
+    h.setNow(expires + 1);
+    h.upsert(withQa(renamed, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS]);
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 3);
+    const last = h.calls[2].body;
+    assert.equal(last.state, '1');
+    assert.equal(last.attributes.sessions[0].title, 'Renamed main');
+    assert.equal(last.attributes.sessions[0].state, 'waiting');
+    assert.equal(last.attributes.alert_token, token, 'no new token/vibration for expiry-driven orange -> blue');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: orange expiry without unread reverts to the original official state immediately and without a new token', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t = NOW + 1000;
+    const expires = t + 5000;
+    h.setNow(t);
+    const doc = makeQaDoc({ alertRevision: 3, updatedAt: t, topics: [orangeTopic('qa-1', expires, { updatedAt: t })] });
+    h.upsert(withQa(running, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const token = h.calls[1].body.attributes.alert_token;
+    assert.ok(token.length > 0);
+    assert.deepEqual(h.timers.pendingDelays(), [5000]);
+
+    h.setNow(expires);
+    h.timers.fireTimeout(5000);
+    await settle();
+    assert.equal(h.calls.length, 3, 'expiry recompute(true) reports the restored state immediately');
+    const last = h.calls[2].body;
+    assert.equal(last.state, '1');
+    assert.equal(last.attributes.sessions[0].id, 'a');
+    assert.equal(last.attributes.sessions[0].state, 'running');
+    assert.equal(last.attributes.alert_token, token, 'restoration reuses the confirmed token: no extra vibration');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'expired timer is not re-armed');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: pure blue unread alerts immediately but never arms an expiry timer', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t = NOW + 1000;
+    h.setNow(t);
+    const doc = makeQaDoc({ alertRevision: 1, updatedAt: t, topics: [blueTopic('qa-1', { updatedAt: t })] });
+    h.upsert(withQa(running, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const token = h.calls[1].body.attributes.alert_token;
+    assert.ok(token.length > 0);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'no debounce and no expiry timer for pure blue');
+    assert.equal(h.timers.pendingTimeouts(), 0);
+
+    // Ordinary update with the same generation: nothing else is emitted.
+    h.setNow(t + 60_000);
+    h.upsert(withQa(running, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[1].body.attributes.alert_token, token);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: unified expiry timer follows the earliest effective orange across mixed topics, then releases to waiting-blue', async () => {
+  const running = fullAgent('a', 'running');
+  const h = harness([running]);
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+
+    const t = NOW + 1000;
+    h.setNow(t);
+    const doc = makeQaDoc({
+      alertRevision: 4,
+      updatedAt: t,
+      topics: [
+        orangeTopic('qa-1', t + 9000, { updatedAt: t }),
+        orangeTopic('qa-2', t + 3000, { unreadAssistant: true, updatedAt: t }),
+        blueTopic('qa-3', { updatedAt: t }),
+      ],
+    });
+    h.upsert(withQa(running, doc));
+    await settle();
+    assert.equal(h.calls.length, 2);
+    const token = h.calls[1].body.attributes.alert_token;
+    assert.ok(token.length > 0);
+    assert.equal(h.calls[1].body.attributes.sessions[0].state, 'waiting');
+    assert.deepEqual(h.timers.pendingDelays(), [3000], 'earliest of the two orange deadlines, pure blue ignored');
+
+    // First deadline: qa-2 becomes unread-blue; qa-1 still orange for another 6000ms.
+    h.setNow(t + 3000);
+    h.timers.fireTimeout(3000);
+    await settle();
+    assert.equal(h.calls.length, 2, 'still waiting: no extra POST at an intermediate expiry');
+    assert.deepEqual(h.timers.pendingDelays(), [6000], 'timer advances to the next still-valid orange deadline');
+
+    // Last deadline: qa-1 expires without unread, but qa-2 and qa-3 remain blue-unread => waiting.
+    h.setNow(t + 9000);
+    h.timers.fireTimeout(6000);
+    await settle();
+    assert.equal(h.calls.length, 2, 'expired orange with remaining unread stays waiting without extra vibration');
+    assert.deepEqual(h.timers.pendingDelays(), [], 'no pending orange remains; blue never arms expiry');
+    assert.equal(h.calls[1].body.attributes.alert_token, token);
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});
+
+test('R146 alerts: authoritative empty or invalid new key suppresses legacy expiry timers and alerts while an absent key keeps R143 legacy behavior', async () => {
+  const running = fullAgent('a', 'running');
+  const authoritativeEmpty = withMeta(running, {
+    [QA_KEY]: makeQaDoc({ topics: [], alertRevision: 0 }),
+    [CHOICES_KEY]: legacyChoicesDoc({ agentId: 'a' }),
+  });
+  const h = harness([authoritativeEmpty]);
+  try {
+    await h.reporter.start();
+    assert.deepEqual(h.timers.pendingDelays(), [DEBOUNCE_MS], 'legacy card expiry is ignored under the authoritative empty new doc');
+    await settle();
+    assert.equal(h.calls.length, 0);
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.calls[0].body.attributes.sessions[0].state, 'running');
+    assert.equal(h.calls[0].body.attributes.alert_token, '');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+
+  const invalidShadow = withMeta(fullAgent('b', 'running'), {
+    [QA_KEY]: null,
+    [CHOICES_KEY]: legacyChoicesDoc({ agentId: 'b' }),
+  });
+  const hBad = harness([invalidShadow]);
+  try {
+    await hBad.reporter.start();
+    assert.deepEqual(hBad.timers.pendingDelays(), [DEBOUNCE_MS], 'explicit null new key fails closed and never arms the legacy expiry');
+    hBad.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(hBad.calls.length, 1);
+    assert.equal(hBad.calls[0].body.attributes.sessions[0].state, 'running');
+    assert.equal(hBad.calls[0].body.attributes.alert_token, '');
+  } finally {
+    hBad.reporter.stop();
+  }
+  assert.equal(hBad.timers.pendingTimeouts(), 0);
+
+  // Control: when the new key is completely absent, the frozen R143 legacy path still works.
+  const legacyOnly = withMeta(fullAgent('c', 'running'), { [CHOICES_KEY]: legacyChoicesDoc({ agentId: 'c' }) });
+  const hLegacy = harness([legacyOnly]);
+  try {
+    await hLegacy.reporter.start();
+    assert.deepEqual(hLegacy.timers.pendingDelays().sort((a, b) => a - b), [DEBOUNCE_MS, 5000]);
+    hLegacy.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(hLegacy.calls.length, 1);
+    assert.equal(hLegacy.calls[0].body.attributes.sessions[0].state, 'waiting');
+    assert.equal(hLegacy.calls[0].body.attributes.alert_token, '', 'legacy documents have no alertRevision and never replay on boot');
+  } finally {
+    hLegacy.reporter.stop();
+  }
+  assert.equal(hLegacy.timers.pendingTimeouts(), 0);
+});
+
+test('R146 relay: new QA review and alertRevision run through the same relayed reporter path on the target sensor', async () => {
+  const remoteRunning = fullAgent('remote-main', 'running');
+  const h = relayHarness([remoteRunning]);
+  try {
+    h.manager.start();
+    await settle(16);
+    assert.deepEqual(h.manager.list(), ['srv_TARGET']);
+    assert.ok(h.timers.pendingDelays().includes(DEBOUNCE_MS));
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1);
+    const first = h.calls[0].body;
+    assert.ok(h.calls[0].url.endsWith('/api/states/sensor.paseo_island_srv_target'));
+    assert.equal(first.attributes.server_id, 'srv_TARGET');
+    assert.equal(first.attributes.reporter, 'srv_WRITER');
+    assert.equal(first.attributes.sessions[0].state, 'running');
+    assert.equal(first.attributes.alert_token, '');
+
+    const t = NOW + 1000;
+    h.setNow(t);
+    const expires = t + 7000;
+    const doc = makeQaDoc({ alertRevision: 1, updatedAt: t, topics: [orangeTopic('qa-1', expires, { updatedAt: t })] });
+    h.remoteUpsert(withQa(remoteRunning, doc));
+    await settle();
+    assert.equal(h.calls.length, 2, 'relayed new QA review raises the waiting transition immediately');
+    const second = h.calls[1];
+    assert.ok(second.url.endsWith('/api/states/sensor.paseo_island_srv_target'));
+    assert.equal(second.body.state, '1');
+    assert.equal(second.body.attributes.server_id, 'srv_TARGET');
+    assert.equal(second.body.attributes.reporter, 'srv_WRITER');
+    assert.equal(second.body.attributes.sessions[0].state, 'waiting');
+    assert.ok(second.body.attributes.alert_token.length > 0);
+    assert.deepEqual(h.timers.pendingDelays(), [7000], 'relayed instance arms the unified QA expiry timer');
+
+    // Same-state generation increase on the relayed instance: fresh token, 0ms flush.
+    const t2 = t + 1000;
+    h.setNow(t2);
+    const doc2 = makeQaDoc({
+      alertRevision: 2,
+      updatedAt: t2,
+      topics: [orangeTopic('qa-1', expires, { updatedAt: t2, revision: 2 })],
+    });
+    h.remoteUpsert(withQa(remoteRunning, doc2));
+    await settle();
+    assert.equal(h.calls.length, 3, 'relayed same-state waiting generation flushes immediately');
+    const third = h.calls[2];
+    assert.ok(third.url.endsWith('/api/states/sensor.paseo_island_srv_target'));
+    assert.equal(third.body.state, '1');
+    assert.equal(third.body.attributes.reporter, 'srv_WRITER');
+    assert.equal(third.body.attributes.sessions[0].state, 'waiting');
+    assert.ok(third.body.attributes.alert_token.length > 0);
+    assert.notEqual(third.body.attributes.alert_token, second.body.attributes.alert_token);
+    assert.deepEqual(h.timers.pendingDelays(), [6000], 'relayed unified expiry timer refreshed from the new sample');
+
+    // Expiry without unread restores the official remote state immediately with the same token.
+    h.setNow(expires);
+    h.timers.fireTimeout(6000);
+    await settle();
+    assert.equal(h.calls.length, 4);
+    const last = h.calls[3].body;
+    assert.equal(last.state, '1');
+    assert.equal(last.attributes.sessions[0].state, 'running');
+    assert.equal(last.attributes.alert_token, third.body.attributes.alert_token);
+    assert.deepEqual(h.timers.pendingDelays(), []);
+  } finally {
+    h.manager.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0);
+});

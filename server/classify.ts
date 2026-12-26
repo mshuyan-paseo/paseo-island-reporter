@@ -7,7 +7,7 @@ import {
   type WorkspaceStateBucket,
 } from "@getpaseo/protocol/agent-state-bucket";
 import { SESSION_WORKBENCH_GOAL_CONTRACT } from "../shared/session-workbench-goal-contract.generated.ts";
-import { hasPendingUserChoices } from "./pending-choices.ts";
+import { readWorkbenchReview, type WorkbenchReview } from "./session-workbench-review.ts";
 
 export {
   SESSION_WORKBENCH_CHOICES_METADATA_KEY,
@@ -16,12 +16,20 @@ export {
   pendingChoicesSummary,
 } from "./pending-choices.ts";
 export type { PendingChoicesSummary } from "./pending-choices.ts";
+export {
+  SESSION_WORKBENCH_QA_METADATA_KEY,
+  SESSION_WORKBENCH_QA_ANSWERS_METADATA_KEY,
+  readWorkbenchReview,
+  hasActionableWorkbenchReview,
+} from "./session-workbench-review.ts";
+export type { WorkbenchReview, WorkbenchReviewSource } from "./session-workbench-review.ts";
 
 /**
  * R64：会话基础状态只调用 Paseo 官方（锁定 SDK 0.22.4）deriveAgentStateBucket。
  * 本文件不再自行实现“谁优先、什么算未读错误、什么算等待”。官方桶到灵动岛
  * 基础显示的映射集中在 OFFICIAL_BUCKET_TO_ISLAND；映射后的灵动岛特有覆盖
- * （目标模式拦截、同机子会话聚合）在 classifyState 后段，不改变官方桶本身。
+ * （统一待查看 review、目标模式拦截、同机子会话聚合）在 classifyState 后段处理，
+ * 不改变官方桶本身。
  */
 
 /** 与官方 getAgentWaitingOn 同一实现（保留导出供子会话聚合复用）。 */
@@ -40,7 +48,7 @@ function normalizedBackgroundWork(agent: AgentLike): AgentStateBucketInput["back
 
 /**
  * 官方状态 → 灵动岛基础显示的唯一映射表。
- * - needs_input：主会话待审批/权限 → 岛上“待确认”（沿用既有 waiting 告警）。
+ * - needs_input：主会话待审批/权限 → 岛上“待查看”（沿用既有 waiting 告警）。
  * - failed：仅未读 error（requiresAttention=true 且 reason=error）→ “出错”。
  * - running：正在运行回合 → “运行中”。
  * - waiting：等待子会话/后台工作 → 灵动岛没有单独的等待类别，沿用“运行中”占位。
@@ -84,7 +92,7 @@ export function officialStateBucket(agent: AgentLike): WorkspaceStateBucket {
  * - 新版目标只写事实字段、不写 loop（读取时可能已被工作台迁移去掉 loop）：
  *   paused===true、存在 obstruction、或 lastTurn.outcome 为 failed/canceled 且非
  *   interruptedBySwitch==true → 已停(null)，finished 提醒立即归类 completed；
- *   lastTurn=completed 且未停止 → 等同旧 waiting（尚无待确认续跑意图）/resuming（意图/切换资格已写），
+ *   lastTurn=completed 且未停止 → 等同旧 waiting（尚无等待用户确认的续跑意图）/resuming（意图/切换资格已写），
  *   保持 running 并吞掉中间 finished；interruptedBySwitch 的中断回合等待切换接力 → resuming。
  *   新鲜草稿（无 lastTurn/停止事实）保持旧口径 {loopState:null}。
  * - R57（工作台有界重试节奏；只读生成的工作台契约，不手抄原因集合）：
@@ -208,16 +216,22 @@ export interface ClassifyContext {
   hasActiveChild?: boolean;
   hasWaitingChild?: boolean;
   suppressStaleFinished?: boolean;
+  /** R146: one already-read unified review for this agent, so SessionTracker and classification share one projection. */
+  review?: WorkbenchReview | null;
 }
 
 export function classifyState(agent: AgentLike, context?: ClassifyContext, now: number = Date.now()): IslandState | null {
-  // R50 (dispatch 187): an unanswered, unresolved, unexpired session-workbench choice card on a
-  // top-level main session is the highest island priority — orange "waiting" — over running,
-  // waitingOn > 0, active goal green, unread error and completed. It shares the top priority of
-  // official needs_input and drives the existing waiting alert transition. Once submitted,
-  // resolved/withdrawn, expired, archived or absent the original v0.1.20 classification below
-  // applies unchanged. Child sessions are rejected inside hasPendingUserChoices (isMainSession).
-  if (hasPendingUserChoices(agent, now)) return "waiting";
+  // R146 (unifies R50 orange choices + R122 blue unread replies + the new session-workbench-qa v1
+  // review): ANY actionable unified review on a top-level main session is the highest island
+  // priority — orange "waiting" for both pending cards and pure-blue unread AI replies — over
+  // running, waitingOn > 0, active goal green light, unread error, attention/completed and done.
+  // It shares the top priority of official needs_input and feeds the existing waiting alert path.
+  // Non-main sessions and every malformed/foreign/proxied/archived review fail closed to
+  // non-actionable inside readWorkbenchReview, so the original official-bucket / child-rollup /
+  // goal-suppression / R129 logic below applies unchanged. When the rest of this function runs,
+  // no pending/awaiting/unread state is consulted: the projection is the single authority.
+  const review = context?.review ?? readWorkbenchReview(agent, now);
+  if (review.actionable) return "waiting";
   const bucket = officialStateBucket(agent);
   const base = OFFICIAL_BUCKET_TO_ISLAND[bucket];
   // 1) 官方最高的两类（待审批、未读错误）以及无活跃基础态直接决定；

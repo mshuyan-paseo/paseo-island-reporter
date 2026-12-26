@@ -477,7 +477,7 @@ test('R57×R64 官方桶优先：未读 error/待审批压过目标层，已读 
   // 官方 failed（未读 error）仍高于目标层：即使存在有效 retryPlan 也显示“出错”。
   const unreadError = { ...finished(retryDoc), status: 'running', requiresAttention: true, attentionReason: 'error' };
   assert.equal(classifyState(unreadError, undefined, R57_NOW), 'error');
-  // 官方 needs_input 高于 failed 与目标层：待审批会话显示“待确认”。
+  // 官方 needs_input 高于 failed 与目标层：待审批会话显示“待查看”。
   const pending = { ...plainIdle(retryDoc), pendingPermissions: [{ id: 'perm' }], requiresAttention: true, attentionReason: 'error' };
   assert.equal(classifyState(pending, undefined, R57_NOW), 'waiting');
   // 已读 error（requiresAttention=false）属官方 done；R64 仅 idle 活跃目标占位，不在 error 生命周期复活。

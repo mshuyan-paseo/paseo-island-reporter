@@ -2,6 +2,7 @@ import type { AgentLike } from "./agent-fields.ts";
 import type { IslandSession, IslandState } from "../shared/types.ts";
 import { classifyState, officialStateBucket } from "./classify.ts";
 import { isMainCandidateIgnoringClosed, isMainSession, resolveLocalParentId } from "./filter.ts";
+import { readWorkbenchReview } from "./session-workbench-review.ts";
 
 export interface Transition {
   agent_id: string;
@@ -17,6 +18,18 @@ export interface ReconcileResult {
   changed: boolean;
   /** R129: earliest reveal deadline among completed mains currently held in the resume settle window. */
   earliestResumedRevealAt: number | null;
+  /**
+   * R146: agents whose unified workbench review advanced `alertRevision` while the session was
+   * ALREADY visibly waiting. The caller must refresh the waiting alert source/token and flush in
+   * 0ms even though there is no state transition. Agents whose state actually changes into waiting
+   * are reported only through `transitions` (exactly one token per reconcile, never both).
+   */
+  reviewAlerts: ReviewAlert[];
+}
+
+export interface ReviewAlert {
+  agent_id: string;
+  title: string;
 }
 
 const ALERT = new Set<IslandState>(["waiting", "error", "completed"]);
@@ -51,11 +64,21 @@ export class SessionTracker {
   private readonly closedMainIds = new Set<string>();
   /** R129: completed resurrected mains held for the settle window, keyed by id with their old finishedSig. */
   private readonly resumedCompletedDeadlines = new Map<string, { sig: string; revealAt: number }>();
+  /**
+   * R146: per-agent last observed `review.alertRevision` of a valid owned `session-workbench-qa`
+   * v1 document (0 when no valid generation exists). Baseline is recorded on the first reconcile
+   * so historical generations are never replayed; later increases on an actionable review while
+   * the visible state was already waiting raise a same-state review alert. A non-actionable doc,
+   * legacy-only data, an invalid doc or a removed key resets the baseline to the current generation
+   * (0 without a valid new document) so a fresh document can alert normally again.
+   */
+  private readonly lastReviewAlertRevision = new Map<string, number>();
   private booted = false;
 
   reconcile(agents: readonly AgentLike[], nowMs: number, hostServerId?: string): ReconcileResult {
     const nowIso = new Date(nowMs).toISOString();
     const transitions: Transition[] = [];
+    const reviewAlerts: ReviewAlert[] = [];
     const next = new Map<string, IslandSession>();
     let changed = false;
 
@@ -70,6 +93,9 @@ export class SessionTracker {
     }
     for (const id of [...this.resumedCompletedDeadlines.keys()]) {
       if (!byId.has(id)) this.resumedCompletedDeadlines.delete(id);
+    }
+    for (const id of [...this.lastReviewAlertRevision.keys()]) {
+      if (!byId.has(id)) this.lastReviewAlertRevision.delete(id);
     }
 
     const ancestorsWithActiveChild = new Set<string>();
@@ -104,6 +130,7 @@ export class SessionTracker {
         this.suppressedFinishedAt.delete(agent.id);
         this.closedMainIds.delete(agent.id);
         this.resumedCompletedDeadlines.delete(agent.id);
+        this.lastReviewAlertRevision.delete(agent.id);
         continue;
       }
       // A main candidate observed asleep is remembered for a later resurrection. Going back to
@@ -112,9 +139,13 @@ export class SessionTracker {
         this.closedMainIds.add(agent.id);
         this.resumedCompletedDeadlines.delete(agent.id);
         this.suppressedFinishedAt.delete(agent.id);
+        this.lastReviewAlertRevision.delete(agent.id);
         continue;
       }
-      if (!isMainSession(agent)) continue;
+      if (!isMainSession(agent)) {
+        this.lastReviewAlertRevision.delete(agent.id);
+        continue;
+      }
       const hasActiveChild = ancestorsWithActiveChild.has(agent.id);
       const hasWaitingChild = ancestorsWithWaitingChild.has(agent.id);
       const isIdleFinished = agent.status === "idle" && agent.requiresAttention === true && agent.attentionReason === "finished";
@@ -132,9 +163,12 @@ export class SessionTracker {
         this.suppressedFinishedAt.delete(agent.id);
       }
       // R57 第三轮 R6：状态映射必须使用与工作台判定相同的采样时刻，不能偷用墙钟 Date.now（否则过期意图两端结论漂移）。
-      const state = classifyState(agent, { hasActiveChild, hasWaitingChild, suppressStaleFinished }, nowMs);
+      // R146: read the unified review once at the same sample; classification and alertRevision share it.
+      const review = readWorkbenchReview(agent, nowMs);
+      const state = classifyState(agent, { hasActiveChild, hasWaitingChild, suppressStaleFinished, review }, nowMs);
       const title = agent.title ?? "";
       const prev = this.sessions.get(agent.id);
+      this.trackReviewGeneration(agent.id, title, review, prev, state, reviewAlerts);
       if (state === "completed") {
         const sig = finishedSig(agent);
         // A main observed closed resurrecting directly as completed is Paseo replaying its old
@@ -205,7 +239,52 @@ export class SessionTracker {
         earliestResumedRevealAt = entry.revealAt;
       }
     }
-    return { sessions: [...next.values()], transitions, changed, earliestResumedRevealAt };
+    return { sessions: [...next.values()], transitions, changed, earliestResumedRevealAt, reviewAlerts };
+  }
+
+  /**
+   * R146 alertRevision bookkeeping (CONTRACT-SUMMARY.md §3.2). Runs for every tracked main session
+   * on every reconcile, before any early `continue` for silent-resume handling, so the generation
+   * baseline stays current even when the visible session is temporarily hidden.
+   */
+  private trackReviewGeneration(
+    agentId: string,
+    title: string,
+    review: ReturnType<typeof readWorkbenchReview>,
+    prev: IslandSession | undefined,
+    state: IslandState | null,
+    reviewAlerts: ReviewAlert[],
+  ): void {
+    const currentGeneration = review.alertRevision !== null ? review.alertRevision : 0;
+    const lastGeneration = this.lastReviewAlertRevision.get(agentId) ?? 0;
+    if (!this.booted) {
+      // Boot/baseline: remember the current generation, never replay history.
+      this.lastReviewAlertRevision.set(agentId, currentGeneration);
+      return;
+    }
+    const trustedRevision = review.source === "qa-v1" ? review.alertRevision : null;
+    if (trustedRevision !== null) {
+      if (review.actionable) {
+        if (trustedRevision > lastGeneration) {
+          this.lastReviewAlertRevision.set(agentId, trustedRevision);
+          // A state change into waiting is delivered once by the normal transition/token path below;
+          // only an already-waiting session needs the same-state refresh (never both for one agent).
+          if (prev !== undefined && prev.state === "waiting" && state === "waiting") {
+            reviewAlerts.push({ agent_id: agentId, title });
+          }
+        }
+        // Equal or stale-older actionable generations never re-alert and never lower the high-water
+        // mark, so an out-of-order replay of an older actionable revision cannot cause duplicates.
+        return;
+      }
+      // Valid but non-actionable (read/submitted/expired snapshot or archived): reset the baseline
+      // to the document's current trusted generation; a later real increase alerts normally.
+      this.lastReviewAlertRevision.set(agentId, trustedRevision);
+      return;
+    }
+    // No trusted new-contract generation (absent key, legacy-only or failed-closed invalid): the
+    // baseline is 0 so a later valid document starting from any generation can alert normally.
+    this.lastReviewAlertRevision.set(agentId, 0);
   }
 
   snapshot(): IslandSession[] {
