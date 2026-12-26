@@ -1409,3 +1409,53 @@ test('R146 alerts F5: reading a failed same-state QA alert withdraws its stale s
   }
   assert.equal(h.timers.pendingTimeouts(), 0);
 });
+
+test('R146 alerts r5 R4-01: an oversized QA document revokes a pending rev5 alert source and rolls retry back to confirmed token', async () => {
+  const officialWaiting = fullAgent('a', 'running', { pendingPermissions: [{ id: 'p' }] });
+  const h = harness([officialWaiting], { respond: (_call, index) => (index === 1 ? { ok: false, status: 503 } : { ok: true, status: 200 }) });
+  try {
+    await h.reporter.start();
+    h.timers.fireTimeout(DEBOUNCE_MS);
+    await settle();
+    assert.equal(h.calls.length, 1, 'boot baseline');
+    assert.equal(h.calls[0].body.attributes.alert_token, '');
+
+    const t1 = NOW + 1000;
+    h.setNow(t1);
+    const rev5 = makeQaDoc({ alertRevision: 5, updatedAt: t1, topics: [blueTopic('qa-1', { updatedAt: t1 })] });
+    h.upsert(withQa(officialWaiting, rev5));
+    await settle();
+    assert.equal(h.calls.length, 2, 'same-state rev5 QA alert starts POST');
+    const rev5Token = h.calls[1].body.attributes.alert_token;
+    assert.equal(rev5Token, `${t1}-1`);
+    assert.equal(h.calls[1].ok, false, 'rev5 alert 503 enters backoff');
+    assert.ok(h.timers.pendingDelays().includes(3000), 'retry armed');
+
+    // The current document still satisfies every per-field bound (title has no consumer cap) and
+    // keeps review/topics consistent, but its UTF-8 JSON size exceeds 64 KiB (70k ASCII title).
+    const t2 = t1 + 1000;
+    h.setNow(t2);
+    const oversized = makeQaDoc({
+      alertRevision: 5,
+      updatedAt: t2,
+      topics: [blueTopic('qa-1', { updatedAt: t2, title: 'T'.repeat(70_000) })],
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(oversized), 'utf8') > 65_536);
+    h.upsert(withQa(officialWaiting, oversized));
+    await settle();
+    assert.equal(h.calls.length, 2, 'oversized invalid snapshot emits no extra POST by itself');
+    assert.ok(h.timers.pendingDelays().includes(3000), 'existing backoff retry remains armed');
+
+    h.setNow(t2 + 3000);
+    h.timers.fireTimeout(3000);
+    await settle();
+    assert.equal(h.calls.length, 3, 'one backoff retry');
+    assert.equal(h.calls[2].ok, true, 'retry accepted');
+    assert.equal(h.calls[2].body.attributes.sessions[0].state, 'waiting', 'official approval still waiting');
+    assert.equal(h.calls[2].body.attributes.alert_token, '', 'overflow invalidates QA generation: retry carries only the previously confirmed empty token');
+    assert.notEqual(h.calls[2].body.attributes.alert_token, rev5Token, 'revoked rev5 token never delivered late');
+  } finally {
+    h.reporter.stop();
+  }
+  assert.equal(h.timers.pendingTimeouts(), 0, 'no phantom timers remain');
+});

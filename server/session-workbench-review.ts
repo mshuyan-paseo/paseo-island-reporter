@@ -64,6 +64,8 @@ const MAX_QA_TOPICS = 40;
 const MAX_QA_SETTLED_TOPICS = 10;
 const MAX_QA_REVIEW_ITEMS = 40;
 const MAX_QA_NEXT_SEQ = 999_999_999;
+/** R145 QA_LIMITS.maxMetadataBytes = 64 KiB UTF-8 JSON bytes (inclusive boundary). */
+const MAX_QA_DOC_BYTES = 64 * 1024;
 
 const QA_DOC_KEYS: ReadonlySet<string> = new Set([
   "version",
@@ -554,6 +556,116 @@ function sameReviewProjection(a: ParsedQaReview, b: ParsedQaReview): boolean {
   return true;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * R146 r5 R4-01: 64 KiB UTF-8 byte guard over a sanitized descriptor-only copy.
+ *
+ * NEVER call JSON.stringify on the raw document: it would execute own getters/toJSON traps and
+ * break F1. After every schema/descriptor check above has passed, materialize a brand-new pure
+ * JSON value using only own data-property descriptors. A cumulative UTF-8 lower-bound budget
+ * rejects huge strings/structures during that walk before they can be copied. The final exact
+ * byte count is then measured with Buffer.byteLength(JSON.stringify(cleanDoc), "utf8").
+ * ------------------------------------------------------------------------------------------- */
+
+type CleanJsonValue = string | number | boolean | null | CleanJsonValue[] | { [key: string]: CleanJsonValue };
+const CLEAN_COPY_FAILED = Symbol("r146.clean-copy-failed");
+
+interface Utf8ByteBudget {
+  used: number;
+  readonly limit: number;
+}
+
+/** Consumes an ASCII JSON token (quotes, punctuation, keyword, safe integer). */
+function chargeAsciiToken(budget: Utf8ByteBudget, token: string): boolean {
+  if (token.length > budget.limit - budget.used) {
+    budget.used = budget.limit + 1;
+    return false;
+  }
+  budget.used += token.length;
+  return true;
+}
+
+/**
+ * Charges a JSON string body's raw UTF-8 bytes. Standard JSON encoding never uses fewer bytes
+ * than the raw UTF-8 body (quotes/escapes only add), so this is a safe lower bound for early
+ * rejection; final exact size still uses the serialized clean copy.
+ */
+function chargeStringBody(budget: Utf8ByteBudget, value: string): boolean {
+  const bytes = Buffer.byteLength(value, "utf8");
+  if (bytes > budget.limit - budget.used) {
+    budget.used = budget.limit + 1;
+    return false;
+  }
+  budget.used += bytes;
+  return true;
+}
+
+function materializeCleanJson(value: unknown, budget: Utf8ByteBudget): CleanJsonValue | typeof CLEAN_COPY_FAILED {
+  if (value === null) {
+    return chargeAsciiToken(budget, "null") ? null : CLEAN_COPY_FAILED;
+  }
+  if (typeof value === "string") {
+    // Opening/closing quotes plus the raw body bytes (escapes can only make the final JSON larger).
+    if (!chargeAsciiToken(budget, "\"\"") || !chargeStringBody(budget, value)) return CLEAN_COPY_FAILED;
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return CLEAN_COPY_FAILED;
+    return chargeAsciiToken(budget, String(value)) ? value : CLEAN_COPY_FAILED;
+  }
+  if (typeof value === "boolean") {
+    return chargeAsciiToken(budget, value ? "true" : "false") ? value : CLEAN_COPY_FAILED;
+  }
+  if (typeof value !== "object") return CLEAN_COPY_FAILED;
+  if (Array.isArray(value)) {
+    if (!chargeAsciiToken(budget, "[]")) return CLEAN_COPY_FAILED;
+    const clean: CleanJsonValue[] = [];
+    for (let index = 0; index < value.length; index += 1) {
+      if (index > 0 && !chargeAsciiToken(budget, ",")) return CLEAN_COPY_FAILED;
+      const desc = Object.getOwnPropertyDescriptor(value, String(index));
+      if (!desc || !("value" in desc) || desc.enumerable !== true) return CLEAN_COPY_FAILED;
+      const child = materializeCleanJson(desc.value, budget);
+      if (child === CLEAN_COPY_FAILED) return CLEAN_COPY_FAILED;
+      clean.push(child);
+    }
+    return clean;
+  }
+  // Already proven to be a strict ordinary record; re-check defensively without invoking getters.
+  if (!isPlainRecord(value)) return CLEAN_COPY_FAILED;
+  if (!chargeAsciiToken(budget, "{}")) return CLEAN_COPY_FAILED;
+  const clean: { [key: string]: CleanJsonValue } = {};
+  let first = true;
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== "symbol") {
+      // Only own enumerable data properties were accepted by validation; never read accessors.
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc || !("value" in desc) || desc.enumerable !== true) return CLEAN_COPY_FAILED;
+      if (!first && !chargeAsciiToken(budget, ",")) return CLEAN_COPY_FAILED;
+      first = false;
+      // Key + quotes + colon is a lower bound on an object member's serialized bytes.
+      if (!chargeAsciiToken(budget, "\"\":") || !chargeStringBody(budget, key)) return CLEAN_COPY_FAILED;
+      const child = materializeCleanJson(desc.value, budget);
+      if (child === CLEAN_COPY_FAILED) return CLEAN_COPY_FAILED;
+      Object.defineProperty(clean, key, { value: child, enumerable: true, writable: true, configurable: true });
+    } else {
+      return CLEAN_COPY_FAILED;
+    }
+  }
+  return clean;
+}
+
+/**
+ * Exact standard-JSON UTF-8 byte guard. `cleanDoc` contains only fresh arrays/plain objects and
+ * primitive values derived from validated own data descriptors, so JSON.stringify cannot run any
+ * user code. 65536 bytes is accepted; anything greater fails the whole document closed.
+ */
+function cleanDocFitsUtf8Budget(rawValidated: UnknownRecord): boolean {
+  const budget: Utf8ByteBudget = { used: 0, limit: MAX_QA_DOC_BYTES };
+  const cleanDoc = materializeCleanJson(rawValidated, budget);
+  if (cleanDoc === CLEAN_COPY_FAILED) return false;
+  const serialized = JSON.stringify(cleanDoc);
+  return typeof serialized === "string" && Buffer.byteLength(serialized, "utf8") <= MAX_QA_DOC_BYTES;
+}
+
 function parseQaDocument(raw: unknown): ParsedQaEnvelope | null {
   if (!isPlainRecord(raw)) return null;
   const version = ownData(raw, "version");
@@ -583,8 +695,12 @@ function parseQaDocument(raw: unknown): ParsedQaEnvelope | null {
   }
   const expected = deriveExpectedReview(topics, updatedAt, review.alertRevision);
   if (!sameReviewProjection(review, expected)) return null;
+  // R146 r5 R4-01: only after the full descriptor-only validation above, check the exact UTF-8
+  // JSON size of a freshly materialized pure copy. Over 65536 bytes rejects the whole document.
+  if (!cleanDocFitsUtf8Budget(raw)) return null;
   return { agentId, archivedAt, updatedAt, nextSeq, review, topics };
 }
+
 /* ---------------------------------------------------------------------------------------------
  * Frozen legacy R122 `session-workbench-qa-answers` v1 strict reader (read:false => pure blue).
  * Mirrors shared/qa-answers.ts `qaAnswersDocSchema` / `qaAnswerItemSchema`.
