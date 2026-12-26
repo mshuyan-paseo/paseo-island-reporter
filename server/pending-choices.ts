@@ -16,9 +16,10 @@ import { isMainSession } from "./filter.ts";
  * The validators below mirror every field, bound, literal, enum, strict-object key set, integer
  * constraint and legacy compatibility boundary of `choicesDocSchema` / `storedChoiceCardSchema`
  * (zod is a devDependency only and is not installed into the managed runtime, so the projection is
- * implemented with dependency-free runtime guards). A document is validated completely into a
- * detached snapshot before any card is counted, so hostile getters/proxies cannot mutate the
- * outcome between validation and projection. Any malformed input fails closed to zero.
+ * implemented with dependency-free runtime guards). A document is validated into detached facts
+ * before any card is counted; validation follows real zod@4.6.7 field/element read order so live
+ * getters observe the same input mutations as the authoritative schema. Any malformed input fails
+ * closed to zero.
  *
  * R143 r2 (242-IR-r143-rev) exact zod@4.6.7 parity hardening:
  * - D1: string min/max length is measured in Unicode code points (surrogate pairs count once, lone
@@ -30,12 +31,14 @@ import { isMainSession } from "./filter.ts";
  * - D3: every strict object reads its known fields first and then checks own + inherited
  *   enumerable string keys via `for...in`; inherited unknowns, `Object.prototype` pollution and
  *   unknown keys injected while getters/traps run all fail closed.
- * - D4: every array is snapshotted once (one length read, one read per index, frozen plain copy);
- *   validation only consumes that immutable snapshot. R143 r3: metadata is JSON pure data where
- *   JS Proxies cannot exist, so `snapshotArray` uses `node:util` `types.isProxy` at entry and
- *   rejects ANY JS Proxy array fail-closed before reading length/indices — stateful Proxies such
- *   as length schedules [0,0,1]/[0,1]/[1,2,2] can no longer under-report length and light a
- *   phantom orange. Ordinary non-Proxy arrays keep the single immutable snapshot path.
+ * - D4: R143 r3 metadata is JSON pure data where JS Proxies cannot exist, so array validation uses
+ *   `node:util` `types.isProxy` at entry and rejects ANY JS Proxy array fail-closed before reading
+ *   length/indices — stateful Proxies such as length schedules [0,0,1]/[0,1]/[1,2,2] can never
+ *   under-report length and light a phantom orange. R143 r4 N2: ordinary non-Proxy arrays are NOT
+ *   prefetched into an immutable snapshot; each element is read live from the ordinary array and
+ *   immediately validated in zod order (bounded initial/live max guard, post-loop min/max on the
+ *   effective parsed length), so element getters that replace later entries, push/pop, or expose
+ *   side-effect-dependent index accessors behave exactly like real zod@4.6.7 (C1-C9).
  * - R143 r3 N1: all seven zod strict objects read ONE declared field at a time in the exact
  *   `shared/choices.ts` shape order and validate it (including nested structures) before touching
  *   the next field; unknown keys are checked via `for...in` only after every field was read and
@@ -195,22 +198,36 @@ function isId(value: unknown): value is string {
 }
 
 /**
- * D4: take a one-time, immutable plain-array snapshot. R143 r3: any JS Proxy array is rejected
- * fail-closed immediately via `node:util` `types.isProxy`, before reading length or any index;
- * this decouples safety from zod's private read counts and closes stateful-Proxy TOCTOU phantom
- * orange for good. For ordinary (non-Proxy) arrays the length is read exactly once and each index
- * is read exactly once into a fresh frozen array; every later check consumes only the snapshot.
+ * R143 r3 D4 + r4 N2: validate an array exactly like zod@4.6.7 `z.array(element).min(min).max(max)`.
+ * - Guard first: `!Array.isArray(value) || types.isProxy(value)` rejects ANY JS Proxy array
+ *   fail-closed before reading its length or any index (r3 D4 contract, lengthReads/indexReads = 0).
+ * - Initial length above max fails immediately like zod's cap guard (no element getters run).
+ * - Ordinary non-Proxy arrays are then read LIVE: `for (let i = 0; i < value.length; i++)` reads
+ *   `value[i]` at iteration time and validates that element immediately. Getters may replace later
+ *   entries, push/pop, or index accessors may depend on earlier getter side effects — all observed
+ *   live, with no prefetch of later element references.
+ * - After the loop, min/max apply to the effective parsed output length (preallocated initial
+ *   length, extended by each assigned index), mirroring zod's `Array(input.length)` output buffer.
+ * - Hard bound: once the live loop reaches index `maxLength`, assigning it would make zod's output
+ *   length `maxLength + 1` and fail max; rejecting there also stops self-growing arrays promptly.
  */
-function snapshotArray(value: unknown, maxLength: number): readonly unknown[] | null {
-  if (types.isProxy(value)) return null;
-  if (!Array.isArray(value)) return null;
-  const length: unknown = value.length;
-  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > maxLength) return null;
-  const snapshot = new Array<unknown>(length);
-  for (let index = 0; index < length; index += 1) {
-    snapshot[index] = value[index];
+function validateArrayElements(
+  value: unknown,
+  minLength: number,
+  maxLength: number,
+  isValidElement: (element: unknown) => boolean,
+): boolean {
+  if (!Array.isArray(value) || types.isProxy(value)) return false;
+  const initialLength: unknown = value.length;
+  if (typeof initialLength !== "number" || !Number.isSafeInteger(initialLength) || initialLength < 0 || initialLength > maxLength) return false;
+  let outputLength = initialLength;
+  for (let index = 0; index < value.length; index += 1) {
+    if (index >= maxLength) return false;
+    const element = value[index];
+    if (!isValidElement(element)) return false;
+    if (index + 1 > outputLength) outputLength = index + 1;
   }
-  return Object.freeze(snapshot);
+  return outputLength >= minLength && outputLength <= maxLength;
 }
 
 function isValidChoiceGroup(value: unknown): boolean {
@@ -264,11 +281,7 @@ function isValidChoiceSubmission(value: unknown): boolean {
   const action = value.action;
   if (!isBoundedString(action, 1, 32)) return false;
   const selectedIds = value.selectedIds;
-  const selectedIdsSnapshot = snapshotArray(selectedIds, 50);
-  if (selectedIdsSnapshot === null) return false;
-  for (let index = 0; index < selectedIdsSnapshot.length; index += 1) {
-    if (!isBoundedString(selectedIdsSnapshot[index], 1, 32)) return false;
-  }
+  if (!validateArrayElements(selectedIds, 0, 50, (element) => isBoundedString(element, 1, 32))) return false;
   const note = value.note;
   if (note !== undefined && !isBoundedString(note, 1, 4000)) return false;
   const messageId = value.messageId;
@@ -329,23 +342,11 @@ function parseStoredChoiceCard(value: unknown): ValidatedCard | null {
   const noteRequired = value.noteRequired;
   if (!isOptionalBoolean(noteRequired)) return null;
   const groups = value.groups;
-  const groupsSnapshot = snapshotArray(groups, 8);
-  if (groupsSnapshot === null) return null;
-  for (let index = 0; index < groupsSnapshot.length; index += 1) {
-    if (!isValidChoiceGroup(groupsSnapshot[index])) return null;
-  }
+  if (!validateArrayElements(groups, 0, 8, isValidChoiceGroup)) return null;
   const items = value.items;
-  const itemsSnapshot = snapshotArray(items, 50);
-  if (itemsSnapshot === null) return null;
-  for (let index = 0; index < itemsSnapshot.length; index += 1) {
-    if (!isValidChoiceItem(itemsSnapshot[index])) return null;
-  }
+  if (!validateArrayElements(items, 0, 50, isValidChoiceItem)) return null;
   const actions = value.actions;
-  const actionsSnapshot = snapshotArray(actions, 4);
-  if (actionsSnapshot === null || actionsSnapshot.length < 1) return null;
-  for (let index = 0; index < actionsSnapshot.length; index += 1) {
-    if (!isValidChoiceAction(actionsSnapshot[index])) return null;
-  }
+  if (!validateArrayElements(actions, 1, 4, isValidChoiceAction)) return null;
   const createdAt = value.createdAt;
   if (!isNonNegativeInteger(createdAt)) return null;
   const expiresAt = value.expiresAt;

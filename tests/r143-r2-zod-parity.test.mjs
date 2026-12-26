@@ -17,8 +17,8 @@ import * as classify from '../server/classify.ts';
  * D3  Every strict object reads its declared fields first and then rejects any unknown own or
  *     inherited enumerable string key via for...in (including getter/Proxy-injected keys and
  *     Object.prototype pollution).
- * D4  Every ordinary non-Proxy array is snapshotted once (one length read, one read per index,
- *     frozen plain copy); validation consumes only that snapshot.
+ * D4  ANY JS Proxy array is rejected fail-closed before reading length/indices. Ordinary non-Proxy
+ *     arrays are read live element-by-element in zod@4.6.7 order (r4 N2), with no prefetch snapshot.
  *
  * R143 r3 final (242-IR-r143-rev): metadata arrives as JSON pure data where JS Proxies cannot
  * exist, so snapshotArray rejects ANY JS Proxy array fail-closed via node:util types.isProxy before
@@ -664,4 +664,164 @@ test('R143 r3 N1-2: selectedIds index getter mutates note before note is read, m
   const actual = assertIrMatchesSw('N1-2 selectedIds index getter clears note', make);
   assert.equal(actual.count, 0);
   assertIrFailClosedEverywhere('N1-2 selectedIds index getter clears note', make);
+});
+
+// ---------------------------------------------------------------------------------------------
+// R4 N2: ordinary non-Proxy arrays are read live element-by-element in zod@4.6.7 order.
+// The early immutable prefetch snapshot is forbidden for ordinary arrays: element getters must
+// observe and mutate the live array exactly as real zod does (C1-C9). Any JS Proxy array stays
+// fail-closed before length/index reads (r3 D4 contract unchanged).
+// ---------------------------------------------------------------------------------------------
+
+function n2Item0WithLabelGetter(onLabel) {
+  const item = { id: 'a', label: 'A' };
+  Object.defineProperty(item, 'label', { enumerable: true, configurable: true, get() { onLabel(); return 'A'; } });
+  return item;
+}
+
+function n2Group0WithLabelGetter(onLabel) {
+  const group = { id: 'g1', label: 'G' };
+  Object.defineProperty(group, 'label', { enumerable: true, configurable: true, get() { onLabel(); return 'G'; } });
+  return group;
+}
+
+function n2Action0WithLabelGetter(onLabel) {
+  const action = { id: 'ok', label: 'OK' };
+  Object.defineProperty(action, 'label', { enumerable: true, configurable: true, get() { onLabel(); return 'OK'; } });
+  return action;
+}
+
+function assertN2Rejected(label, make) {
+  const oracle = assertIrMatchesSw(label, make);
+  assert.equal(oracle.ok, false, `${label}: SW/zod must reject`);
+  assert.equal(oracle.count, 0, `${label}: SW authority count zero`);
+  assertIrFailClosedEverywhere(label, make);
+}
+
+function assertN2Accepted(label, make) {
+  const oracle = assertIrMatchesSw(label, make);
+  assert.equal(oracle.ok, true, `${label}: SW/zod must accept`);
+  assert.equal(oracle.count, 1, `${label}: SW authority count one`);
+  assert.equal(oracle.earliestExpiresAt, NOW + 60_000, `${label}: SW earliest expiry`);
+  assert.deepEqual(pending.pendingChoicesSummary(makeAgent('main', make()), NOW), { count: 1, earliestExpiresAt: NOW + 60_000 }, `${label}: agent summary`);
+  assert.equal(classify.classifyState(makeAgent('main', make()), undefined, NOW), 'waiting', `${label}: classify waiting`);
+}
+
+test('R143 r4 N2 C1: item0.label getter replacing later items[1] with an invalid element is seen live', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const items = [n2Item0WithLabelGetter(() => { items[1] = null; }), { id: 'b', label: 'B' }];
+    return makeDocRaw([makeCard({ items })]);
+  };
+  assertN2Rejected('C1 items[1] valid -> null', make);
+});
+
+test('R143 r4 N2 C2: item0.label getter replacing later items[1] with a legal element is seen live', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const items = [n2Item0WithLabelGetter(() => { items[1] = { id: 'b', label: 'B' }; }), null];
+    return makeDocRaw([makeCard({ items })]);
+  };
+  assertN2Accepted('C2 items[1] null -> legal', make);
+});
+
+test('R143 r4 N2 C3: item0.label getter pushing an invalid third item is validated by the live loop', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const items = [n2Item0WithLabelGetter(() => { items.push(null); }), { id: 'b', label: 'B' }];
+    return makeDocRaw([makeCard({ items })]);
+  };
+  assertN2Rejected('C3 items push invalid third', make);
+});
+
+test('R143 r4 N2 C4: item0.label getter popping an invalid tail element makes the shorter live array valid', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const items = [n2Item0WithLabelGetter(() => { items.pop(); }), null];
+    return makeDocRaw([makeCard({ items })]);
+  };
+  assertN2Accepted('C4 items pop invalid tail', make);
+});
+
+test('R143 r4 N2 C5: item0.label getter pushing items past max 50 is rejected by the live loop with a hard bound', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const items = [n2Item0WithLabelGetter(() => {
+      for (let index = 0; index < 49; index += 1) items.push({ id: `x${index}`, label: 'X' });
+    }), { id: 'b', label: 'B' }];
+    return makeDocRaw([makeCard({ items })]);
+  };
+  assertN2Rejected('C5 items push over max 50', make);
+});
+
+test('R143 r4 N2 C6: items index accessor depending on item0.label getter side effect is read live', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    let flag = false;
+    const items = [n2Item0WithLabelGetter(() => { flag = true; })];
+    Object.defineProperty(items, '1', { enumerable: true, configurable: true, get() { return flag ? { id: 'b', label: 'B' } : null; } });
+    return makeDocRaw([makeCard({ items })]);
+  };
+  assertN2Accepted('C6 items[1] accessor depends on item0 getter', make);
+});
+
+test('R143 r4 N2 C7: group0.label getter replacing later groups[1] with an invalid element is seen live', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const groups = [n2Group0WithLabelGetter(() => { groups[1] = null; }), { id: 'g2', label: 'G2' }];
+    return makeDocRaw([makeCard({ groups })]);
+  };
+  assertN2Rejected('C7 groups[1] valid -> null', make);
+});
+
+test('R143 r4 N2 C8: action0.label getter replacing later actions[1] with an invalid element is seen live', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const actions = [n2Action0WithLabelGetter(() => { actions[1] = null; }), { id: 'ok2', label: 'OK2' }];
+    return makeDocRaw([makeCard({ actions })]);
+  };
+  assertN2Rejected('C8 actions[1] valid -> null', make);
+});
+
+test('R143 r4 N2 C9: reverse over-strict case where item0.label getter invalidates the old tail ref and replaces it with a new legal item', (t) => {
+  if (!requireSw(t)) return;
+  const make = () => {
+    const oldTail = { id: 'b', label: 'B' };
+    const items = [n2Item0WithLabelGetter(() => { oldTail.label = ''; items[1] = { id: 'c', label: 'C' }; }), oldTail];
+    return makeDocRaw([makeCard({ items })]);
+  };
+  assertN2Accepted('C9 reverse old tail invalidated but replaced by legal live item', make);
+});
+
+test('R143 r4 N2 supplementary: selectedIds and actions ordinary accessors follow live zod order and max guard', (t) => {
+  if (!requireSw(t)) return;
+  const makeSelectedPush = () => {
+    const selectedIds = ['a', 'b'];
+    Object.defineProperty(selectedIds, '0', { enumerable: true, configurable: true, get() { selectedIds.push(''); return 'a'; } });
+    return makeDocRaw([
+      makeCard({ cardId: 'valid-sibling', expiresAt: NOW + 7000 }),
+      makeCard({ cardId: 'submitted', submission: { action: 'ok', selectedIds, note: 'good', messageId: 'm1', submittedAt: NOW - 1, sendFailed: false } }),
+    ]);
+  };
+  assertN2Rejected('N2 selectedIds[0] getter pushes invalid third', makeSelectedPush);
+  const makeSelectedPop = () => {
+    const selectedIds = ['a', ''];
+    Object.defineProperty(selectedIds, '0', { enumerable: true, configurable: true, get() { selectedIds.pop(); return 'a'; } });
+    return makeDocRaw([
+      makeCard({ cardId: 'valid-sibling', expiresAt: NOW + 7000 }),
+      makeCard({ cardId: 'submitted', submission: { action: 'ok', selectedIds, note: 'good', messageId: 'm1', submittedAt: NOW - 1, sendFailed: false } }),
+    ]);
+  };
+  const popOracle = assertIrMatchesSw('N2 selectedIds[0] getter pops invalid tail', makeSelectedPop);
+  assert.equal(popOracle.ok, true);
+  assert.equal(popOracle.count, 1);
+  assert.equal(popOracle.earliestExpiresAt, NOW + 7000);
+  assert.deepEqual(pending.pendingChoicesSummary(makeAgent('main', makeSelectedPop()), NOW), { count: 1, earliestExpiresAt: NOW + 7000 });
+  const makeActionsPush = () => {
+    const actions = [n2Action0WithLabelGetter(() => {
+      actions.push({ id: 'ok2', label: 'OK2' }, { id: 'ok3', label: 'OK3' }, { id: 'ok4', label: 'OK4' });
+    }), { id: 'ok5', label: 'OK5' }];
+    return makeDocRaw([makeCard({ actions })]);
+  };
+  assertN2Rejected('N2 actions getter pushes over max 4', makeActionsPush);
 });
