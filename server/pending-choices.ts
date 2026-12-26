@@ -19,6 +19,19 @@ import { isMainSession } from "./filter.ts";
  * detached snapshot before any card is counted, so hostile getters/proxies cannot mutate the
  * outcome between validation and projection. Any malformed input fails closed to zero.
  *
+ * R143 r2 (242-IR-r143-rev) exact zod@4.6.7 parity hardening:
+ * - D1: string min/max length is measured in Unicode code points (surrogate pairs count once, lone
+ *   surrogates count once), not UTF-16 code units; all 17 bounded string fields use this helper.
+ * - D2: the `cards` record uses zod `util.isPlainObject` semantics (Date/Map/Set/RegExp/class
+ *   instances/arrays/TypedArrays/rejected), rejects any own enumerable symbol key, ignores
+ *   non-enumerable own keys, and skips own `"__proto__"` before reading its value (so a
+ *   `__proto__` card is never validated and never counted, while valid real siblings still count).
+ * - D3: every strict object reads its known fields first and then checks own + inherited
+ *   enumerable string keys via `for...in`; inherited unknowns, `Object.prototype` pollution and
+ *   unknown keys injected while getters/traps run all fail closed.
+ * - D4: every array is snapshotted once (one length read, one read per index, frozen plain copy);
+ *   validation only consumes that immutable snapshot, closing stateful-Proxy length TOCTOU.
+ *
  * Legacy compatibility boundary (same as the workbench schema): a complete v1 document may still
  * carry v0.4.1 cards without `resolved`, old submissions without `delivery`, and omitted
  * `mode`/`allowNote` defaults; the document envelope itself (`version`, `agentId`, `nextSeq`,
@@ -43,12 +56,13 @@ function isRecord(value: unknown): value is UnknownRecord {
 }
 
 /* ---------------------------------------------------------------------------------------------
- * Authoritative schema mirror (session-workbench v0.7.4 shared/choices.ts).
+ * Authoritative schema mirror (session-workbench v0.7.4 shared/choices.ts + zod@4.6.7).
  * Every property is read once at its validation site; the caller never re-reads raw metadata.
  * ------------------------------------------------------------------------------------------- */
 
 const ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const ACTION_ID_RE = /^[a-z][a-z0-9_]{0,31}$/;
+const HIGH_SURROGATE_RE = /[\uD800-\uDBFF]/;
 
 const CHOICE_MODES: ReadonlySet<string> = new Set(["multi", "single", "text"]);
 const ACTION_KINDS: ReadonlySet<string> = new Set(["primary", "secondary", "danger"]);
@@ -80,12 +94,47 @@ const CARD_KEYS: ReadonlySet<string> = new Set([
   "resolved",
 ]);
 
-/** Zod strict object: only own enumerable string keys are inspected and unknown keys reject. */
-function hasOnlyKeys(record: UnknownRecord, allowed: ReadonlySet<string>): boolean {
-  for (const key of Object.keys(record)) {
+/**
+ * D3: zod strict object checks keys only after its shape fields were validated, using one
+ * `for...in` over own AND inherited enumerable string keys. Unknown keys (including an enumerable
+ * `__proto__` or prototype pollution) reject the whole object; symbol keys are not seen by
+ * `for...in` and are ignored by zod strict objects. Must be called after all known fields have
+ * been read and validated so dynamically injected keys are observed too.
+ */
+function hasOnlyDeclaredEnumerableKeys(record: UnknownRecord, allowed: ReadonlySet<string>): boolean {
+  for (const key in record) {
     if (!allowed.has(key)) return false;
   }
   return true;
+}
+
+/** D2: exact mirror of zod@4.6.7 util.isPlainObject for the `cards` record schema. */
+function isPlainObjectRecord(value: unknown): value is UnknownRecord {
+  if (!isRecord(value)) return false;
+  const ctor = value.constructor;
+  if (ctor === undefined) return true;
+  if (typeof ctor !== "function") return true;
+  const prot = (ctor as { prototype?: unknown }).prototype;
+  if (typeof prot !== "object" || prot === null || Array.isArray(prot)) return false;
+  if (!Object.prototype.hasOwnProperty.call(prot, "isPrototypeOf")) return false;
+  return true;
+}
+
+/**
+ * D1: zod@4.6.7 util.codePointLength — a surrogate pair counts as one code point, a lone
+ * surrogate as one. Equivalent to zod's optimized scanner (and to [...str].length).
+ */
+function codePointLength(value: string): number {
+  const units = value.length;
+  if (!HIGH_SURROGATE_RE.test(value)) return units;
+  let count = units;
+  for (let index = 0; index < units - 1; index += 1) {
+    if ((value.charCodeAt(index) & 0xfc00) === 0xd800 && (value.charCodeAt(index + 1) & 0xfc00) === 0xdc00) {
+      count -= 1;
+      index += 1;
+    }
+  }
+  return count;
 }
 
 /** Zod `z.number().int().nonnegative()` (zod 4 int also requires a safe integer; -0 is accepted). */
@@ -98,15 +147,17 @@ function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-/** Zod `z.string().min(min).max(max)` with no trim transform. */
+/** D1: Zod `z.string().min(min).max(max)` measured in Unicode code points, no trim transform. */
 function isBoundedString(value: unknown, min: number, max: number): value is string {
-  return typeof value === "string" && value.length >= min && value.length <= max;
+  if (typeof value !== "string") return false;
+  const length = codePointLength(value);
+  return length >= min && length <= max;
 }
 
-/** Zod `z.string().trim().min(min).max(max)`: trim happens before the length checks. */
+/** D1: Zod `z.string().trim().min(min).max(max)`: trim first, then count code points. */
 function isTrimmedBoundedString(value: unknown, min: number, max: number): value is string {
   if (typeof value !== "string") return false;
-  const length = value.trim().length;
+  const length = codePointLength(value.trim());
   return length >= min && length <= max;
 }
 
@@ -134,14 +185,32 @@ function isId(value: unknown): value is string {
   return typeof value === "string" && ID_RE.test(value);
 }
 
+/**
+ * D4: take a one-time, immutable plain-array snapshot. The length is read exactly once and each
+ * index is read exactly once into a fresh frozen array; every later check consumes only the
+ * snapshot, never the raw (possibly stateful Proxy) input.
+ */
+function snapshotArray(value: unknown, maxLength: number): readonly unknown[] | null {
+  if (!Array.isArray(value)) return null;
+  const length: unknown = value.length;
+  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > maxLength) return null;
+  const snapshot = new Array<unknown>(length);
+  for (let index = 0; index < length; index += 1) {
+    snapshot[index] = value[index];
+  }
+  return Object.freeze(snapshot);
+}
+
 function isValidChoiceGroup(value: unknown): boolean {
-  if (!isRecord(value) || !hasOnlyKeys(value, GROUP_KEYS)) return false;
+  if (!isRecord(value)) return false;
   const { id, label } = value;
-  return isId(id) && isTrimmedBoundedString(label, 1, 80);
+  if (!isId(id)) return false;
+  if (!isTrimmedBoundedString(label, 1, 80)) return false;
+  return hasOnlyDeclaredEnumerableKeys(value, GROUP_KEYS);
 }
 
 function isValidChoiceItem(value: unknown): boolean {
-  if (!isRecord(value) || !hasOnlyKeys(value, ITEM_KEYS)) return false;
+  if (!isRecord(value)) return false;
   const { id, label, description, recommended, detail, groupId, defaultChecked } = value;
   if (!isId(id)) return false;
   if (!isTrimmedBoundedString(label, 1, 160)) return false;
@@ -150,26 +219,27 @@ function isValidChoiceItem(value: unknown): boolean {
   if (!isOptionalTrimmedString(detail, 600)) return false;
   if (groupId !== undefined && !isId(groupId)) return false;
   if (!isOptionalBoolean(defaultChecked)) return false;
-  return true;
+  return hasOnlyDeclaredEnumerableKeys(value, ITEM_KEYS);
 }
 
 function isValidChoiceAction(value: unknown): boolean {
-  if (!isRecord(value) || !hasOnlyKeys(value, ACTION_KEYS)) return false;
+  if (!isRecord(value)) return false;
   const { id, label, kind, submitsSelections } = value;
   if (typeof id !== "string" || !ACTION_ID_RE.test(id)) return false;
   if (!isTrimmedBoundedString(label, 1, 40)) return false;
   if (!isOptionalEnum(kind, ACTION_KINDS)) return false;
   if (!isOptionalBoolean(submitsSelections)) return false;
-  return true;
+  return hasOnlyDeclaredEnumerableKeys(value, ACTION_KEYS);
 }
 
 function isValidChoiceSubmission(value: unknown): boolean {
-  if (!isRecord(value) || !hasOnlyKeys(value, SUBMISSION_KEYS)) return false;
+  if (!isRecord(value)) return false;
   const { action, selectedIds, note, messageId, submittedAt, sendFailed, delivery } = value;
   if (!isBoundedString(action, 1, 32)) return false;
-  if (!Array.isArray(selectedIds) || selectedIds.length > 50) return false;
-  for (let index = 0; index < selectedIds.length; index += 1) {
-    if (!isBoundedString(selectedIds[index], 1, 32)) return false;
+  const selectedIdsSnapshot = snapshotArray(selectedIds, 50);
+  if (selectedIdsSnapshot === null) return false;
+  for (let index = 0; index < selectedIdsSnapshot.length; index += 1) {
+    if (!isBoundedString(selectedIdsSnapshot[index], 1, 32)) return false;
   }
   if (note !== undefined && !isBoundedString(note, 1, 4000)) return false;
   if (!isBoundedString(messageId, 1, 256)) return false;
@@ -180,16 +250,16 @@ function isValidChoiceSubmission(value: unknown): boolean {
     // superRefine: explicit delivery and legacy sendFailed must agree.
     if (sendFailed !== (delivery === "failed")) return false;
   }
-  return true;
+  return hasOnlyDeclaredEnumerableKeys(value, SUBMISSION_KEYS);
 }
 
 function isValidChoiceResolved(value: unknown): boolean {
-  if (!isRecord(value) || !hasOnlyKeys(value, RESOLVED_KEYS)) return false;
+  if (!isRecord(value)) return false;
   const { at, reason, note } = value;
   if (!isNonNegativeInteger(at)) return false;
   if (typeof reason !== "string" || !RESOLVE_REASONS.has(reason)) return false;
   if (note !== undefined && !isBoundedString(note, 1, 300)) return false;
-  return true;
+  return hasOnlyDeclaredEnumerableKeys(value, RESOLVED_KEYS);
 }
 
 /** Detached card facts derived only from a fully validated stored card. */
@@ -200,7 +270,7 @@ interface ValidatedCard {
 }
 
 function parseStoredChoiceCard(value: unknown): ValidatedCard | null {
-  if (!isRecord(value) || !hasOnlyKeys(value, CARD_KEYS)) return null;
+  if (!isRecord(value)) return null;
   const {
     cardId,
     inputKey,
@@ -228,17 +298,20 @@ function parseStoredChoiceCard(value: unknown): ValidatedCard | null {
   if (!isOptionalBoolean(allowNote)) return null; // omitted -> default false
   if (!isOptionalBoundedString(notePlaceholder, 200)) return null;
   if (!isOptionalBoolean(noteRequired)) return null;
-  if (!Array.isArray(groups) || groups.length > 8) return null;
-  for (let index = 0; index < groups.length; index += 1) {
-    if (!isValidChoiceGroup(groups[index])) return null;
+  const groupsSnapshot = snapshotArray(groups, 8);
+  if (groupsSnapshot === null) return null;
+  for (let index = 0; index < groupsSnapshot.length; index += 1) {
+    if (!isValidChoiceGroup(groupsSnapshot[index])) return null;
   }
-  if (!Array.isArray(items) || items.length > 50) return null;
-  for (let index = 0; index < items.length; index += 1) {
-    if (!isValidChoiceItem(items[index])) return null;
+  const itemsSnapshot = snapshotArray(items, 50);
+  if (itemsSnapshot === null) return null;
+  for (let index = 0; index < itemsSnapshot.length; index += 1) {
+    if (!isValidChoiceItem(itemsSnapshot[index])) return null;
   }
-  if (!Array.isArray(actions) || actions.length < 1 || actions.length > 4) return null;
-  for (let index = 0; index < actions.length; index += 1) {
-    if (!isValidChoiceAction(actions[index])) return null;
+  const actionsSnapshot = snapshotArray(actions, 4);
+  if (actionsSnapshot === null || actionsSnapshot.length < 1) return null;
+  for (let index = 0; index < actionsSnapshot.length; index += 1) {
+    if (!isValidChoiceAction(actionsSnapshot[index])) return null;
   }
   if (!isNonNegativeInteger(createdAt)) return null;
   if (!isNonNegativeInteger(expiresAt)) return null;
@@ -246,6 +319,8 @@ function parseStoredChoiceCard(value: unknown): ValidatedCard | null {
   if (submission !== null && !isValidChoiceSubmission(submission)) return null;
   // `resolved` is nullable().optional(): undefined/null mean unresolved; any other value validates.
   if (resolved !== undefined && resolved !== null && !isValidChoiceResolved(resolved)) return null;
+  // D3: strict check runs after all known fields/nested values have been read and validated.
+  if (!hasOnlyDeclaredEnumerableKeys(value, CARD_KEYS)) return null;
   return {
     expiresAt,
     hasSubmission: submission !== null,
@@ -259,21 +334,39 @@ interface ValidatedChoicesDoc {
   cards: ValidatedCard[];
 }
 
+/**
+ * D2: mirror zod's z.record(z.string(), storedChoiceCardSchema) iteration on a plain record:
+ * - Reflect.ownKeys + enumerable filter (own non-enumerable keys ignored; inherited keys ignored);
+ * - own enumerable symbol keys fail the key schema and reject the whole record;
+ * - own enumerable "__proto__" is skipped before its value is read or validated, so it never
+ *   counts as a card and never invalidates valid real siblings.
+ */
+function parseCardsRecord(value: unknown): ValidatedCard[] | null {
+  if (!isPlainObjectRecord(value)) return null;
+  const validatedCards: ValidatedCard[] = [];
+  for (const key of Reflect.ownKeys(value)) {
+    if (key === "__proto__") continue;
+    if (!Object.prototype.propertyIsEnumerable.call(value, key)) continue;
+    if (typeof key !== "string") return null;
+    const card = parseStoredChoiceCard(value[key]);
+    if (card === null) return null; // one invalid card invalidates the whole document
+    validatedCards.push(card);
+  }
+  return validatedCards;
+}
+
 function parseChoicesDoc(rawMetadataValue: unknown): ValidatedChoicesDoc | null {
-  if (!isRecord(rawMetadataValue) || !hasOnlyKeys(rawMetadataValue, DOC_KEYS)) return null;
+  if (!isRecord(rawMetadataValue)) return null;
   const { version, agentId, nextSeq, archivedAt, updatedAt, cards } = rawMetadataValue;
   if (version !== 1) return null;
   if (!isBoundedString(agentId, 1, 256)) return null;
   if (!isPositiveInteger(nextSeq)) return null;
   if (archivedAt !== null && !isNonNegativeInteger(archivedAt)) return null;
   if (!isNonNegativeInteger(updatedAt)) return null;
-  if (!isRecord(cards)) return null;
-  const validatedCards: ValidatedCard[] = [];
-  for (const key of Object.keys(cards)) {
-    const card = parseStoredChoiceCard(cards[key]);
-    if (card === null) return null; // one invalid card invalidates the whole document
-    validatedCards.push(card);
-  }
+  const validatedCards = parseCardsRecord(cards);
+  if (validatedCards === null) return null;
+  // D3: for...in check after the declared fields (including cards) were read and validated.
+  if (!hasOnlyDeclaredEnumerableKeys(rawMetadataValue, DOC_KEYS)) return null;
   return { agentId, archivedAt, cards: validatedCards };
 }
 
@@ -282,10 +375,14 @@ function parseChoicesDoc(rawMetadataValue: unknown): ValidatedChoicesDoc | null 
  *
  * A document counts only when the whole value passes the strict v0.7.4 `choicesDocSchema`:
  * - strict version-1 envelope (`version`, `agentId`, `nextSeq`, `archivedAt`, `updatedAt`, `cards`)
- *   with no unknown keys and safe-integer timestamps/counters;
+ *   with no unknown enumerable own/inherited keys and safe-integer timestamps/counters;
+ * - `cards` is a plain record (zod `isPlainObject`), with own enumerable symbol keys rejected and
+ *   own enumerable `__proto__` skipped exactly like zod's record parser;
  * - every card in `cards` passes `storedChoiceCardSchema` (including all nested groups/items/
  *   actions/submission/resolved strict objects and bounds); one malformed card rejects the whole
  *   document;
+ * - string bounds are measured in Unicode code points (zod@4.6.7), and arrays are immutable
+ *   one-read snapshots (no stateful Proxy length TOCTOU);
  * - when `expectedAgentId` is provided it must be a non-empty string exactly equal to `doc.agentId`
  *   (an empty/non-string owner or a mismatch fails closed; omitting the third argument preserves the
  *   original owner-agnostic pure-helper signature);
