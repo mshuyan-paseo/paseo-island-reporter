@@ -1,0 +1,6 @@
+# R141 r2: raw-byte LF contracts (R165 session-state-machine lock and synced R141 masters).
+# Pin these shared files to LF in the index and in every checkout, including the target
+# version tree materialized by scripts/release.mjs under .git on Windows core.autocrlf=true.
+shared/session-state-machine.ts text eol=lf
+shared/private-text-redaction.ts text eol=lf
+tests/fixtures/path-redaction-vectors.json text eol=lf
