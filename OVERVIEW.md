@@ -2,6 +2,10 @@
 
 把本机 Paseo 主会话的实时状态上报到 Home Assistant，供 iPhone 灵动岛汇总显示。插件只观察主会话；跨主机汇总、显示拼装与推送全部由 Home Assistant 侧完成。可选地，插件可经本机守护进程的主机路由代其他主机上报（relayHosts），写入被代报主机原有的传感器，供其网络出口受限时代为送达 HA。
 
+### Unreleased
+
+- **R141 r15 共享脱敏母版与发布门禁同步（派单 242-R141，独立分支 `chore/r141-sync-gates` 基于 `main` `475df325`，2026-12-27，不升版本号、不发版；现行口径取代此前 R98）**：经母仓 `node scripts/sync-gates.mjs --apply --repos paseo-island-reporter` 精准同步，`shared/private-text-redaction.ts` 对齐 R141 r15 晋升母版（`8f8986c1`，LF 287,019 B，SHA-256 `b3781963ebe1a7f1499e0ac3f20822ee302c7f64422faff2eb8635321c5b7646`），修复 URL 密码脱敏泄漏等；`tests/fixtures/path-redaction-vectors.json` 对齐统一向量 1,892 条（LF 619,511 B，SHA-256 `32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`）；`scripts/release.mjs`（22,541 B，SHA-256 `e9030585addf208c9697b5cc21351a64438b8be6285352a2e2c8894af4ad9ccb`）与 `scripts/release-selftest.mjs`（35,833 B，SHA-256 `23353302b15008be1c13ee1ec34a5a3ebb95c3febaa7385b337a4be484e162d6`）同步到 `8f8986c1` 模板（发布脚本补齐目标版本树检查等发布前校验）。`shared/session-state-machine.ts` 已随 R165 接入并与模板逐字节一致（17,799 B，SHA-256 `32005c5b2619c83ff67d5f3b76ed184888943bcd0f3bb1f87bae632cdb3da7b7`），本次无改动、无需接线或产品代码变更。`server/log-hygiene.ts`、`server/local-daemon-connection.ts` 等运行时出口继续委托共享脱敏母版，行为随母版收紧，需随下一次正式发版生效；业务源码零改动。
+
 ### v0.2.1（2026-12-27）
 
 - **R165（跨主机执行会话 242-island-r165）接入全软件统一六档会话状态机共享模块，为发版 `v0.2.1` 做好准备**：隔离克隆基线 `origin/main == origin/dev == v0.2.0^{commit} == e27fc5ff4b5ec2de962b0e493f91fbc83657613d`，分支 `feat/r165-unified-session-state-machine`；版本保持 `0.2.0`，`package.json`/`package-lock.json`/`paseo-plugin.json`/`scripts/**`/`shared/private-text-redaction.ts`/`tests/fixtures/path-redaction-vectors.json` 零改动，不新增依赖，不发版、不安装或重载插件、不重启 Paseo。
