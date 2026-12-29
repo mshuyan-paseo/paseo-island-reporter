@@ -255,7 +255,7 @@ test('RPT01: reporter 在真实 SDK connect pending 时 stop —— start 收尾
       log: (m) => logs.push(m),
       connect: (signal) => connectLocalDaemon(signal),
       fetchImpl: async () => ({ ok: true, status: 200 }),
-      readServerId: async () => 'srv_REPORTER143A',
+        serverId: 'srv_REPORTER143A',
     });
     try {
       const starting = reporter.start().then(() => ({ kind: 'resolved' }), (error) => ({ kind: 'rejected', error }));

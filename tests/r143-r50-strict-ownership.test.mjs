@@ -670,7 +670,7 @@ test('R143 reporter: foreign-owner or malformed choices never raise waiting or a
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; },
     timers,
     now: () => fixedNow,
-    readServerId: async () => 'srv_R143',
+    serverId: 'srv_R143',
   });
   const attach = (agent, docValue) => ({ ...agent, metadata: { ...(agent.metadata ?? {}), [CHOICES_KEY]: docValue } });
   const upsert = (agent) => observer.update({ type: 'agent_update', payload: { kind: 'upsert', agent } });

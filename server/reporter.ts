@@ -1,16 +1,15 @@
-import { readFile } from "node:fs/promises";
 import { hostname } from "node:os";
-import { join } from "node:path";
 import type { PluginSettings } from "@getpaseo/plugin/server";
 import type { OwnedSubscription, PaseoAgentListResult } from "@getpaseo/client";
 import { reporterSettings } from "../shared/settings.ts";
 import type { IslandSession, IslandState } from "../shared/types.ts";
 import type { AgentLike } from "./agent-fields.ts";
-import { connectLocalDaemon, paseoHome, settleWithin, STOP_TEARDOWN_BUDGET_MS, type LocalDaemon } from "./daemon.ts";
+import { connectLocalDaemon, settleWithin, STOP_TEARDOWN_BUDGET_MS, type LocalDaemon } from "./daemon.ts";
 import { buildSnapshotAttributes } from "./payload.ts";
 import { hostSlug } from "./slug.ts";
 import { SessionTracker } from "./transitions.ts";
-import { cappedDetail, shouldLogFailure } from "./log-hygiene.ts";
+import { cappedDetail, redactSensitive, shouldLogFailure } from "./log-hygiene.ts";
+import { createIslandStatusObserver } from "./observability.ts";
 import { readWorkbenchReview } from "./session-workbench-review.ts";
 
 const PAGE_LIMIT = 200;
@@ -29,15 +28,6 @@ export const CONNECT_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000] as const;
  */
 export const CHOICES_EXPIRY_MAX_DELAY_MS = 2_147_483_647;
 
-/** Reads the local daemon serverId from PASEO_HOME/server-id (empty when unavailable). */
-export async function readLocalServerId(): Promise<string> {
-  try {
-    return (await readFile(join(paseoHome(), "server-id"), "utf8")).trim();
-  } catch {
-    return "";
-  }
-}
-
 type TimerFns = {
   setTimeout: (fn: () => void, ms: number) => unknown;
   clearTimeout: (handle: unknown) => void;
@@ -52,7 +42,19 @@ export interface ReporterDeps {
   fetchImpl?: (url: string, init: RequestInit) => Promise<{ ok: boolean; status: number }>;
   timers?: TimerFns;
   now?: () => number;
-  readServerId?: () => Promise<string>;
+  /**
+   * R227 S-B9 (Paseo 0.23.0): the identity is injected synchronously from `server.host.id`.
+   * Local instances receive the daemon's own host id; relay instances receive the configured
+   * target host id. A missing/blank id is fail-closed — this reporter never reads host-internal
+   * identity files and never polls for a late identity.
+   */
+  serverId?: string;
+  /**
+   * Optional fallback for `attributes.host_label` when the hostLabel setting is blank. The entry
+   * passes `server.host.label`; relay instances always override hostLabel with their configured
+   * display name, so this fallback is only used by the local reporter.
+   */
+  defaultHostLabel?: string;
   /**
    * Writer identity for the snapshot `reporter` attribute. Defaults to this
    * instance's own serverId (local reporting). Relay instances pass the LOCAL
@@ -108,7 +110,10 @@ export function createReporter(deps: ReporterDeps) {
     clearInterval: (h) => clearInterval(h as ReturnType<typeof setInterval>),
   };
   const now = deps.now ?? Date.now;
-  const readServerId = deps.readServerId ?? readLocalServerId;
+  const serverId = typeof deps.serverId === "string" ? deps.serverId.trim() : "";
+  const slug = serverId ? hostSlug(serverId) : "";
+  const reporterId = deps.reporterServerId?.trim() || serverId;
+  const defaultHostLabel = typeof deps.defaultHostLabel === "string" ? deps.defaultHostLabel.trim() : "";
 
   const tracker = new SessionTracker();
   const agents = new Map<string, AgentLike>();
@@ -125,9 +130,8 @@ export function createReporter(deps: ReporterDeps) {
   let subEstablishFailures = 0;
   /** G2-RPT-01 (dispatch 134-A): consecutive runtime error callbacks of the directory subscription; throttles its log isomorphically to subEstablishFailures. */
   let subErrorFailures = 0;
-  let serverId = "";
-  let slug = "";
-  let reporterId = "";
+  const islandStatus = createIslandStatusObserver(log);
+  let haReportingConnected = false;
   let config: Config = { enabled: true, haUrl: "", haToken: "", hostLabel: "" };
   let currentSessions: IslandSession[] = [];
   let debounceTimer: unknown = null;
@@ -248,8 +252,15 @@ export function createReporter(deps: ReporterDeps) {
         if (shouldLogFailure(postFailStreak)) log(`HA POST ${path} -> HTTP ${res.status} (x${postFailStreak})`);
         return false;
       }
-      if (postFailStreak > 0) log(`HA POST ${path} recovered after ${postFailStreak} failure(s)`);
+      const recovered = postFailStreak > 0;
+      if (recovered) log(`HA POST ${path} recovered after ${postFailStreak} failure(s)`);
       postFailStreak = 0;
+      if (!haReportingConnected) {
+        haReportingConnected = true;
+        // S-B4: one positive delivery edge per reporter instance. Recovery after failures already
+        // has its single "recovered" line above, so it is not duplicated here.
+        if (!recovered) log(redactSensitive("HA reporting connected: first snapshot delivered"));
+      }
       return true;
     } catch (err) {
       // G2-RPT-03: a stop-aborted request exits silently — no failure log, no streak, no retry.
@@ -489,6 +500,7 @@ export function createReporter(deps: ReporterDeps) {
     const atNow = now();
     const result = tracker.reconcile([...agents.values()], atNow, serverId || undefined);
     currentSessions = result.sessions;
+    islandStatus.observe(currentSessions);
     // R146: a transition into an alert state OR a new actionable QA alertRevision on a session that
     // was already waiting both mint one fresh token and flush immediately (0ms, cancelling the
     // ordinary 400ms debounce). One reconcile yields at most one token/POST regardless of how many
@@ -820,18 +832,9 @@ export function createReporter(deps: ReporterDeps) {
         enabled: v.enabled !== false,
         haUrl: typeof v.haUrl === "string" ? v.haUrl.trim() : "",
         haToken: typeof v.haToken === "string" ? v.haToken.trim() : "",
-        hostLabel: (typeof v.hostLabel === "string" && v.hostLabel.trim()) ? v.hostLabel.trim() : hostname(),
+        hostLabel: (typeof v.hostLabel === "string" && v.hostLabel.trim()) ? v.hostLabel.trim() : (defaultHostLabel || hostname()),
       };
     }
-  }
-
-  // G2-9 (dispatch 51-B): re-read server-id when it was absent at boot but appears later (symmetric
-  // with relay-manager's per-reconcile read), so a late-arriving server-id un-deafens the reporter.
-  async function ensureServerId(): Promise<void> {
-    if (serverId) return;
-    serverId = await readServerId();
-    slug = serverId ? hostSlug(serverId) : "";
-    reporterId = deps.reporterServerId?.trim() || serverId;
   }
 
   // Bounded backoff reconnect: a failed first connect must not leave the plugin nominally running
@@ -839,7 +842,6 @@ export function createReporter(deps: ReporterDeps) {
   // connect succeeds or stop() is called.
   async function attemptConnect(): Promise<void> {
     if (stopped) return;
-    await ensureServerId();
     try {
       daemon = await connect(stopController.signal);
       connectFailStreak = 0;
@@ -874,26 +876,21 @@ export function createReporter(deps: ReporterDeps) {
     if (!stopped && tickTimer === null) {
       tickTimer = timers.setInterval(() => {
         if (stopped) return;
-        const hadServerId = Boolean(serverId);
-        void ensureServerId().then(() => {
-          if (stopped) return;
-          if (!hadServerId && serverId && canReport()) scheduleSnapshot();
-          if (subHealthy) return;
-          if (!subscription && now() >= nextResubAt) {
-            // 退避到点：重建订阅由首快照完成本轮全量对账；只有重建失败（无订阅）才补普通全量。
-            void (async () => {
-              if (stopped) return;
-              await subscribeDirectory();
-              if (stopped) return;
-              if (!subscription) await fullList();
-            })();
-            return;
-          }
-          void fullList();
-        });
+        if (subHealthy) return;
+        if (!subscription && now() >= nextResubAt) {
+          // 退避到点：重建订阅由首快照完成本轮全量对账；只有重建失败（无订阅）才补普通全量。
+          void (async () => {
+            if (stopped) return;
+            await subscribeDirectory();
+            if (stopped) return;
+            if (!subscription) await fullList();
+          })();
+          return;
+        }
+        void fullList();
       }, FALLBACK_TICK_MS);
     }
-    log(`Reporter started; server=${serverId || "unknown"} slug=${slug || "none"} sessions=${currentSessions.length}`);
+    log(`Reporter started; server=${serverId} slug=${slug} sessions=${currentSessions.length}`);
   }
 
   function start(): Promise<void> {
@@ -901,9 +898,12 @@ export function createReporter(deps: ReporterDeps) {
       firstListSucceeded = false; // G1-10: every start begins with no known count
       clearReviewExpiryTimer();
       clearResumedSettleTimer();
-      serverId = await readServerId();
-      slug = serverId ? hostSlug(serverId) : "";
-      reporterId = deps.reporterServerId?.trim() || serverId;
+      // R227 S-B9: identity comes only from the host-injected server.host.id. Without it the
+      // reporter is fail-closed: no daemon connect, no polling, no fallback file read, one warning.
+      if (!serverId) {
+        log(redactSensitive("Reporter idle: missing server.host.id (reporting disabled, fail-closed)"));
+        return;
+      }
       await readConfig();
       await attemptConnect();
     })();

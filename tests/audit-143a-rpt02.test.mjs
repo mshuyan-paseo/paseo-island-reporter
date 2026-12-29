@@ -86,7 +86,7 @@ function harness(initialAgents, options = {}) {
     },
     timers,
     now: () => options.now ?? Date.parse('2026-12-23T10:00:00Z'),
-    readServerId: async () => 'srv_ABC',
+    serverId: 'srv_ABC',
   });
   return {
     reporter, timers, calls, logs,
@@ -242,7 +242,7 @@ test('RPT02: 首次全量列表失败→首次成功仍立即补发一次（保�
     log: () => {},
     connect: async () => daemon,
     fetchImpl: async (url, init) => { posts.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; },
-    timers, readServerId: async () => 'srv_ABC',
+    timers, serverId: 'srv_ABC',
   });
   try {
     await reporter.start();

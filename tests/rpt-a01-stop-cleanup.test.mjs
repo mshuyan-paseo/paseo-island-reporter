@@ -374,7 +374,7 @@ test('A-01 routed reporter stop: releases routed API while origin is open, then 
         log: (message) => logs.push(message),
         connect: (signal) => { seenSignal = signal; return connectRoutedDaemon(fake.targetServerId, signal); },
         fetchImpl: async () => ({ ok: true, status: 200 }),
-        readServerId: async () => fake.serverId,
+        serverId: fake.serverId,
       });
       try {
         await reporter.start();
@@ -441,7 +441,7 @@ test('A-01 local origin reporter stop: awaits origin API release while connected
         log: (message) => logs.push(message),
         connect: (signal) => { seenSignal = signal; return connectLocalDaemon(signal); },
         fetchImpl: async () => ({ ok: true, status: 200 }),
-        readServerId: async () => fake.serverId,
+        serverId: fake.serverId,
       });
       try {
         await reporter.start();
@@ -502,7 +502,7 @@ test('A-01 routed reporter stop when transport is already disconnected: silent l
         log: (message) => logs.push(message),
         connect: (signal) => { seenSignal = signal; return connectRoutedDaemon(fake.targetServerId, signal); },
         fetchImpl: async () => ({ ok: true, status: 200 }),
-        readServerId: async () => fake.serverId,
+        serverId: fake.serverId,
       });
       try {
         await reporter.start();
@@ -565,7 +565,7 @@ test('A-01 routed reporter stop with hung remote release: bounded timeout still 
         log: (message) => logs.push(message),
         connect: (signal) => connectRoutedDaemon(fake.targetServerId, signal),
         fetchImpl: async () => ({ ok: true, status: 200 }),
-        readServerId: async () => fake.serverId,
+        serverId: fake.serverId,
       });
       try {
         await reporter.start();
@@ -618,7 +618,7 @@ test('A-01 relay-manager stop: every real relay instance releases its routed API
       const manager = createRelayManager({
         settings,
         log: (message) => logs.push(message),
-        readLocalServerIdImpl: async () => fake.serverId,
+        localServerId: fake.serverId,
       });
       try {
         manager.start();
@@ -679,7 +679,7 @@ test('A-01 relay-manager reconcile removal: removed real relay instance releases
       const manager = createRelayManager({
         settings,
         log: (message) => logs.push(message),
-        readLocalServerIdImpl: async () => fake.serverId,
+        localServerId: fake.serverId,
       });
       try {
         manager.start();

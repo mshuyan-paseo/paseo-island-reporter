@@ -1,6 +1,7 @@
 // Dispatch 51-B red baselines (behavioral, existing createReporter API):
 // G2-2 resubscribe single-flight leak, G2-7 silent no-subscription branch,
-// G2-8 HA POST log throttle, G2-9 late server-id re-read. These FAIL before the fix.
+// G2-8 HA POST log throttle. G2-9 late server-id re-read is retired by R227 S-B9 (Paseo 0.23.0
+// injects server.host.id); its regression slot now guards fail-closed behavior instead.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createReporter, HEARTBEAT_MS, FALLBACK_TICK_MS } from '../server/reporter.ts';
@@ -45,7 +46,7 @@ test('G2-2 subscribeDirectory single-flight: no concurrent rebuild, stop release
     }
     return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
   } } }, close: async () => {} };
-  const reporter = createReporter({ settings: settings(), log: () => {}, connect: async () => daemon, fetchImpl: async () => ({ ok: true, status: 200 }), timers, now: () => nowMs, readServerId: async () => 'srv_X' });
+  const reporter = createReporter({ settings: settings(), log: () => {}, connect: async () => daemon, fetchImpl: async () => ({ ok: true, status: 200 }), timers, now: () => nowMs, serverId: 'srv_X' });
   await reporter.start(); await tick();
   observer.error(new Error('lost')); await tick();
   nowMs += 6000; timers.fireInterval(FALLBACK_TICK_MS); await tick();   // rebuild #2 hangs
@@ -64,7 +65,7 @@ test('G2-7 no-subscription branch logs and backs off', async () => {
     if (opts && opts.subscribe) { subscribeCalls += 1; return { entries: [], pageInfo: { hasMore: false, nextCursor: null } }; } // no subscription
     return { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
   } } }, close: async () => {} };
-  const reporter = createReporter({ settings: settings(), log: (m) => logs.push(m), connect: async () => daemon, fetchImpl: async () => ({ ok: true, status: 200 }), timers, now: () => nowMs, readServerId: async () => 'srv_X' });
+  const reporter = createReporter({ settings: settings(), log: (m) => logs.push(m), connect: async () => daemon, fetchImpl: async () => ({ ok: true, status: 200 }), timers, now: () => nowMs, serverId: 'srv_X' });
   await reporter.start(); await tick();
   assert.equal(subscribeCalls, 1);
   assert.ok(logs.some((m) => /subscription/i.test(m)), 'no-subscription branch must leave a log');
@@ -79,7 +80,7 @@ test('G2-8 HA POST failure logs throttled and recovery logged', async () => {
   const timers = fakeTimers(); let nowMs = 1_000_000;
   const logs = []; let fail = true;
   const daemon = { api: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) } }, close: async () => {} };
-  const reporter = createReporter({ settings: settings(), log: (m) => logs.push(m), connect: async () => daemon, fetchImpl: async () => (fail ? { ok: false, status: 500 } : { ok: true, status: 200 }), timers, now: () => nowMs, readServerId: async () => 'srv_X' });
+  const reporter = createReporter({ settings: settings(), log: (m) => logs.push(m), connect: async () => daemon, fetchImpl: async () => (fail ? { ok: false, status: 500 } : { ok: true, status: 200 }), timers, now: () => nowMs, serverId: 'srv_X' });
   await reporter.start(); await tick();
   timers.flushTimeouts(); await tick();
   for (let i = 0; i < 12; i += 1) { nowMs += HEARTBEAT_MS; timers.fireInterval(HEARTBEAT_MS); await tick(); }
@@ -90,20 +91,20 @@ test('G2-8 HA POST failure logs throttled and recovery logged', async () => {
   reporter.stop();
 });
 
-// G2-9: server-id absent at boot then appearing must be picked up on a later tick.
-test('G2-9 late server-id is re-read and reporting starts', async () => {
+// G2-9 retired (R227 S-B9): the old implementation polled a host-internal file from the fallback
+// tick to pick up a late identity. Under Paseo 0.23.0 the identity is server.host.id, injected
+// synchronously at contribute time; its absence is fail-closed and no tick can revive it.
+test('G2-9 retired (R227 S-B9): absent injected identity stays fail-closed with no polling or late revival', async () => {
   const timers = fakeTimers(); let nowMs = 1_000_000;
-  let serverId = '';
-  const calls = [];
+  const logs = []; let connects = 0; const calls = [];
   const daemon = { api: { agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) } }, close: async () => {} };
-  const reporter = createReporter({ settings: settings(), log: () => {}, connect: async () => daemon, fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; }, timers, now: () => nowMs, readServerId: async () => serverId });
+  const reporter = createReporter({ settings: settings(), log: (m) => logs.push(m), connect: async () => { connects += 1; return daemon; }, fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; }, timers, now: () => nowMs, serverId: '' });
   await reporter.start(); await tick();
+  for (let i = 0; i < 5; i += 1) { nowMs += FALLBACK_TICK_MS; timers.fireInterval(FALLBACK_TICK_MS); await tick(); }
   timers.flushTimeouts(); await tick();
-  assert.equal(calls.length, 0, 'no report while serverId missing');
-  serverId = 'srv_LATE';
-  nowMs += FALLBACK_TICK_MS; timers.fireInterval(FALLBACK_TICK_MS); await tick();
-  timers.flushTimeouts(); await tick();
-  assert.ok(calls.length >= 1, 'late server-id must be picked up and reporting start');
+  assert.equal(connects, 0, 'no daemon connection without an injected identity');
+  assert.equal(calls.length, 0, 'no report when the injected identity is missing');
+  assert.equal(logs.filter((m) => m.includes('missing server.host.id')).length, 1, 'one explicit sanitized warning, no tick spam');
   reporter.stop();
 });
 
@@ -129,7 +130,7 @@ test('G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next
     fetchImpl: async () => ({ ok: true, status: 200 }),
     timers,
     now: () => nowMs,
-    readServerId: async () => 'srv_X',
+    serverId: 'srv_X',
   });
   await reporter.start(); await tick();
   // Wait for first fullList failure (x1).
@@ -163,7 +164,7 @@ test('G1-RPT-02: fullList recovery resets listFailStreak and logs recovery, next
     fetchImpl: async () => ({ ok: true, status: 200 }),
     timers,
     now: () => nowMs,
-    readServerId: async () => 'srv_X',
+    serverId: 'srv_X',
   });
   await reporter2.start(); await tick();
   assert.equal(logs2.filter((m) => m.includes('Full list failed (x1)')).length, 1);

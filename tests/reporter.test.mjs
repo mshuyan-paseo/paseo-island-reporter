@@ -107,7 +107,7 @@ function harness(initialAgents, options = {}) {
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return fetchImpl(url, init); },
     timers,
     now: () => nowMs,
-    readServerId: options.readServerId ?? (async () => 'srv_ABC'),
+    serverId: options.serverId ?? 'srv_ABC',
     ...(options.reporterServerId ? { reporterServerId: options.reporterServerId } : {}),
   });
   return {
@@ -843,7 +843,7 @@ test('full lifecycle never issues any /api/events/ request', async () => {
 
 test('relay instance uses target serverId slug and configured hostLabel; reporter attribute is the writer', async () => {
   const h = harness([running('a')], {
-    readServerId: async () => 'srv_q6h9fRcT5zn1',
+    serverId: 'srv_q6h9fRcT5zn1',
     reporterServerId: 'srv_nrFyUful_SWy',
     hostLabel: 'cage',
   });
@@ -872,7 +872,7 @@ test('local instance reporter attribute defaults to its own serverId', async () 
 test('route acquisition failure (target offline) backs off 2s/5s/10s/30s and never posts meanwhile', async () => {
   const h = harness([running('a')], {
     connectFails: 4,
-    readServerId: async () => 'srv_TARGET',
+    serverId: 'srv_TARGET',
     reporterServerId: 'srv_WRITER',
     hostLabel: 'cage',
   });
@@ -924,7 +924,7 @@ test('mid-run route loss keeps the last known session count (never a false 0) un
 
 test('relay instance with enabled=false issues no POST (does not overwrite the sensor)', async () => {
   const h = harness([running('a')], {
-    readServerId: async () => 'srv_TARGET',
+    serverId: 'srv_TARGET',
     reporterServerId: 'srv_WRITER',
     hostLabel: 'cage',
   });

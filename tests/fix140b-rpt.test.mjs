@@ -16,7 +16,7 @@
 // it is now once per skip episode (re-adding the entry after removal logs again).
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS, FALLBACK_TICK_MS } from '../server/reporter.ts';
+import { createReporter, DEBOUNCE_MS, HEARTBEAT_MS } from '../server/reporter.ts';
 import { createRelayManager } from '../server/relay-manager.ts';
 import { withFullSnapshot } from './helpers/full-snapshot.mjs';
 
@@ -114,7 +114,7 @@ function harness(initialAgents, options = {}) {
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return fetchImpl(url, init); },
     timers,
     now: () => nowMs,
-    readServerId: async () => 'srv_ABC',
+    serverId: 'srv_ABC',
   });
   return {
     reporter, settings, timers, calls, logs,
@@ -331,45 +331,44 @@ function fakeReporterFactory(events) {
   return (deps) => {
     let id = '';
     return {
-      start: async () => { id = await deps.readServerId(); events.push(`start:${id}:${deps.reporterServerId}`); },
+      start: async () => { id = deps.serverId; events.push(`start:${id}:${deps.reporterServerId}`); },
       stop: () => { events.push(`stop:${id}`); },
     };
   };
 }
 
-test('RPT-R2: settings-not-ready logs once per failure episode across 45s ticks; recovery then re-failure logs again', async () => {
+test('RPT-R2: settings-not-ready logs once per failure episode across repeated invalid reconciles; recovery then re-failure logs again', async () => {
   const events = [];
   const logs = [];
-  const timers = fakeTimers();
   const settings = fakeSettings({ ...baseValues, relayHosts: 'srv_A=alpha' });
   settings.setRaw({ status: 'invalid', revision: 'r0', error: 'bad' });
   const manager = createRelayManager({
     settings,
     log: (m) => logs.push(m),
-    timers,
+    localServerId: 'srv_LOCAL',
     createReporterImpl: fakeReporterFactory(events),
     connectRouted: async () => fakeDaemon([]),
-    readLocalServerIdImpl: async () => '', // server-id absent -> O1 tick armed (double fault)
   });
   const notReady = () => logs.filter((m) => m.includes('settings not ready'));
   manager.start();
   await settle();
   assert.equal(notReady().length, 1, 'first invalid-settings reconcile logs exactly one line');
-  assert.ok(timers.pendingIntervals().includes(FALLBACK_TICK_MS), 'O1 re-read tick armed while the identity is absent');
   for (let i = 0; i < 5; i += 1) {
-    timers.fireInterval(FALLBACK_TICK_MS);
+    // Each settings notification re-enters reconcile while settings remain invalid (R227 S-B9: no identity polling timer).
+    settings.setRaw({ status: 'invalid', revision: `r${i + 1}`, error: 'bad' });
     await settle();
   }
-  assert.equal(notReady().length, 1, 'five 45s ticks under sustained invalid settings add ZERO lines (episode dedup)');
-  // Recovery: settings become ready (identity still absent -> idle, instances unchanged).
+  assert.equal(notReady().length, 1, 'five repeated invalid reconciles add ZERO lines (episode dedup)');
+  // Recovery: settings become ready and the configured relay instance starts normally.
   settings.set({ ...baseValues, relayHosts: 'srv_A=alpha' });
   await settle();
   assert.equal(notReady().length, 1, 'recovery adds no line');
+  assert.deepEqual(manager.list(), ['srv_A']);
   // A NEW failure episode after recovery may log again — exactly one more line.
-  settings.setRaw({ status: 'invalid', revision: 'r3', error: 'bad again' });
+  settings.setRaw({ status: 'invalid', revision: 'r8', error: 'bad again' });
   await settle();
   assert.equal(notReady().length, 2, 're-failure after recovery logs one new line');
-  timers.fireInterval(FALLBACK_TICK_MS);
+  settings.setRaw({ status: 'invalid', revision: 'r9', error: 'bad again' });
   await settle();
   assert.equal(notReady().length, 2, 'the new episode is deduped as well');
   manager.stop();
@@ -384,7 +383,7 @@ test('RPT-R2: Relay skip local-host notice logs once per episode across repeated
     log: (m) => logs.push(m),
     createReporterImpl: fakeReporterFactory(events),
     connectRouted: async () => fakeDaemon([]),
-    readLocalServerIdImpl: async () => 'srv_LOCAL',
+    localServerId: 'srv_LOCAL',
   });
   const skipLogs = () => logs.filter((m) => m.includes('Relay skip: srv_LOCAL'));
   manager.start();

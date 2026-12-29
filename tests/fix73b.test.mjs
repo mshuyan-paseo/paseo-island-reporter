@@ -196,7 +196,7 @@ function harness(initialAgents) {
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; },
     timers,
     now: () => nowMs,
-    readServerId: async () => 'srv_ABC',
+    serverId: 'srv_ABC',
   });
   return {
     reporter, timers, calls,

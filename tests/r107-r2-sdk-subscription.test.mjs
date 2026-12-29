@@ -141,7 +141,7 @@ test('R2-SDK 真实 @getpaseo/client@0.22.4 订阅首快照回放：启动仅 1 
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; },
     timers,
     now: () => Date.parse('2026-12-25T08:00:00Z'),
-    readServerId: async () => 'srv_R107_R2_SDK',
+    serverId: 'srv_R107_R2_SDK',
   });
   try {
     await reporter.start();

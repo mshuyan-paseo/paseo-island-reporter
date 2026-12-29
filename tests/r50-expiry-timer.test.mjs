@@ -170,7 +170,7 @@ function harness(initialAgents, options = {}) {
     },
     timers,
     now,
-    readServerId: async () => 'srv_R50',
+    serverId: 'srv_R50',
   });
   return {
     reporter, settings, timers, calls, logs,
@@ -601,7 +601,7 @@ function relayHarness(agents, options = {}) {
     settings,
     log: (m) => logs.push(m),
     connectRouted: async () => remoteDaemon,
-    readLocalServerIdImpl: async () => 'srv_WRITER',
+    localServerId: 'srv_WRITER',
     createReporterImpl: (deps) => createReporter({
       ...deps,
       timers,

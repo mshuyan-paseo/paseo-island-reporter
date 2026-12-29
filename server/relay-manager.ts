@@ -2,25 +2,22 @@ import type { PluginSettings } from "@getpaseo/plugin/server";
 import { reporterSettings } from "../shared/settings.ts";
 import type { LocalDaemon } from "./daemon.ts";
 import { connectRoutedDaemon, parseRelayHosts, type RelayHost } from "./relay.ts";
-import { createReporter, FALLBACK_TICK_MS, readLocalServerId } from "./reporter.ts";
+import { createReporter } from "./reporter.ts";
 import { cappedDetail, redactSensitive, shouldLogFailure } from "./log-hygiene.ts";
 
 type ReporterSettings = PluginSettings<typeof reporterSettings.schema>;
 
-/** Only the periodic server-id re-read needs a timer; injectable for deterministic tests. */
-type RelayTimers = {
-  setInterval: (fn: () => void, ms: number) => unknown;
-  clearInterval: (handle: unknown) => void;
-};
-
 export interface RelayManagerDeps {
   settings: ReporterSettings;
   log: (message: string) => void;
-  /** Test injection points; production uses the real routing / reporter / server-id read. */
+  /**
+   * R227 S-B9 (Paseo 0.23.0): the local daemon identity injected as `server.host.id`. Relay
+   * targets are never relayed when they equal this id; a missing/blank id is fail-closed.
+   */
+  localServerId?: string;
+  /** Test injection points; production uses the real routing / reporter implementations. */
   connectRouted?: (serverId: string, signal: AbortSignal) => Promise<LocalDaemon>;
   createReporterImpl?: typeof createReporter;
-  readLocalServerIdImpl?: () => Promise<string>;
-  timers?: RelayTimers;
 }
 
 interface RelayInstance {
@@ -35,65 +32,41 @@ interface RelayInstance {
  * - added entries start a new instance (target serverId/slug, configured label,
  *   local haUrl/haToken/enabled, writer `reporter` attribute = local serverId);
  * - removed entries stop their instance; a label change restarts the instance;
- * - the local serverId is never relayed (single writer per sensor);
+ * - the local host id (server.host.id) is never relayed (single writer per sensor);
  * - stop() (plugin unload) stops every instance WITHOUT any HA write — the
  *   reporter's stop path issues no POST, so disabling/unloading never overwrites
  *   another writer's sensor state.
  * Reconciles are serialized so rapid settings changes cannot interleave.
- * A local server-id that was absent at boot is re-read on a periodic tick (O1,
- * symmetric with the local reporter's G2-9 fallback tick), so a late identity
- * un-deafens relay reporting even when no settings change ever arrives; the tick
- * is cleared as soon as the identity is known and on stop().
+ * R227 S-B9: the local identity is injected synchronously by the entry from
+ * `server.host.id`. There is no host file read, no late-identity re-read and no
+ * identity polling timer: an absent id fails closed with one sanitized warning
+ * per instance and zero relay instances.
  */
 export function createRelayManager(deps: RelayManagerDeps) {
   const { settings, log } = deps;
   const connectRouted = deps.connectRouted ?? connectRoutedDaemon;
   const createReporterImpl = deps.createReporterImpl ?? createReporter;
-  const readLocal = deps.readLocalServerIdImpl ?? readLocalServerId;
-  const timers = deps.timers ?? {
-    setInterval: (fn, ms) => setInterval(fn, ms),
-    clearInterval: (h) => clearInterval(h as ReturnType<typeof setInterval>),
-  };
+  const localServerId = typeof deps.localServerId === "string" ? deps.localServerId.trim() : "";
   const instances = new Map<string, RelayInstance>();
   /** A-01: teardown promises already started by reconcile removals/restarts, awaited by stop(). */
   const stopping = new Set<Promise<void>>();
   let stopPromise: Promise<void> | null = null;
   let stopped = false;
-  let localServerId = "";
   let queue: Promise<void> = Promise.resolve();
   // R2-G2-04 (dispatch 65-B, C2): consecutive reconcile failures throttle their log (first + every
   // 10th); a successful reconcile resets the streak.
   let reconcileFailStreak = 0;
-  // O1 (dispatch 137-D): periodic re-read of a local server-id that was absent at boot, symmetric
-  // with the local reporter's G2-9 fallback tick (reporter.ts ensureServerId). Without it a late
-  // server-id plus no settings change left relay reporting permanently deaf.
-  let serverIdRetryTimer: unknown = null;
-  // The idle notice is logged once per idle episode, not once per re-read tick (a 45s tick would
-  // otherwise emit ~80 homogeneous lines/hour and evict the daemon's diagnostic buffer).
-  let serverIdIdleLogged = false;
-  // RPT-R2 (dispatch 140-B): the settings-not-ready notice follows the same episode contract —
-  // once per failure episode (the O1 45s tick re-reconciles while the identity is absent, so an
-  // unthrottled line per reconcile would flood under sustained invalid settings); a ready read
-  // resets the episode so a later failure logs again.
+  // The missing-identity notice is logged once per manager instance (never per reconcile); the
+  // identity is static for the lifetime of the daemon, so there is no idle episode to reset.
+  let localIdentityIdleLogged = false;
+  // RPT-R2 (dispatch 140-B): the settings-not-ready notice follows an episode contract —
+  // once per failure episode while settings remain invalid; a ready read resets the episode so a
+  // later failure logs again.
   let settingsNotReadyLogged = false;
   // RPT-R2 (dispatch 140-B): the local-host skip notice is logged once per skip episode, not on
   // every reconcile while the config keeps the local entry. Removing the entry ends the episode;
   // re-adding it logs again.
   const localSkipLogged = new Set<string>();
-
-  function clearServerIdRetry(): void {
-    if (serverIdRetryTimer !== null) timers.clearInterval(serverIdRetryTimer);
-    serverIdRetryTimer = null;
-  }
-
-  function armServerIdRetry(): void {
-    if (stopped || localServerId || serverIdRetryTimer !== null) return;
-    serverIdRetryTimer = timers.setInterval(() => {
-      if (stopped) return;
-      // Serialized like every other reconcile; the read itself happens inside reconcile().
-      enqueue();
-    }, FALLBACK_TICK_MS);
-  }
 
   /**
    * A-01: starts one instance teardown synchronously (preserving legacy event ordering for sync
@@ -129,14 +102,14 @@ export function createRelayManager(deps: RelayManagerDeps) {
 
   async function reconcile(): Promise<void> {
     if (stopped) return;
-    if (!localServerId) localServerId = await readLocal();
-    if (stopped) return;
-    // O1: keep re-reading while the identity is absent, and stop polling once it is known.
-    if (localServerId) {
-      clearServerIdRetry();
-      serverIdIdleLogged = false;
-    } else {
-      armServerIdRetry();
+    // R227 S-B9: fail-closed. No host-internal file read and no periodic re-read: the identity is
+    // supplied once by the entry point from server.host.id.
+    if (!localServerId) {
+      if (!localIdentityIdleLogged) {
+        log(redactSensitive("Relay idle: local host identity unavailable (server.host.id missing, fail-closed)"));
+        localIdentityIdleLogged = true;
+      }
+      return;
     }
     const state = await settings.read();
     if (stopped) return;
@@ -148,13 +121,6 @@ export function createRelayManager(deps: RelayManagerDeps) {
       return;
     }
     settingsNotReadyLogged = false;
-    if (!localServerId) {
-      if (!serverIdIdleLogged) {
-        log("Relay idle: local serverId unavailable");
-        serverIdIdleLogged = true;
-      }
-      return;
-    }
     const wanted = new Map<string, RelayHost>();
     const entries = parseRelayHosts(state.values.relayHosts);
     const present = new Set(entries.map((entry) => entry.serverId));
@@ -193,7 +159,7 @@ export function createRelayManager(deps: RelayManagerDeps) {
         settings: labelSettings(entry.label),
         log: (message) => log(`[relay ${serverId}] ${message}`),
         connect: (signal) => connectRouted(serverId, signal),
-        readServerId: async () => serverId,
+        serverId,
         reporterServerId: localServerId,
       });
       instances.set(serverId, { reporter, label: entry.label });
@@ -213,7 +179,7 @@ export function createRelayManager(deps: RelayManagerDeps) {
   const removeSettingsListener = settings.subscribe(() => enqueue());
 
   /**
-   * A-01: asynchronous bounded stop. Synchronously marks stopped, clears timers/settings
+   * A-01: asynchronous bounded stop. Synchronously marks stopped, clears the settings
    * subscription and initiates every active instance's stop; returns a memoized never-rejecting
    * Promise<void> that settles after all instances (and any reconcile-initiated removal already
    * in flight) finish their own bounded ordered cleanup. Legacy sync callers ignoring the
@@ -222,7 +188,6 @@ export function createRelayManager(deps: RelayManagerDeps) {
   function stop(): Promise<void> {
     if (stopPromise) return stopPromise;
     stopped = true;
-    clearServerIdRetry();
     removeSettingsListener();
     const active = [...instances.values()];
     instances.clear();

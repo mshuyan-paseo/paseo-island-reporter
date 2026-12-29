@@ -108,7 +108,7 @@ function reporterHarness(fake, options = {}) {
   const reporter = createReporter({
     settings, log: (m) => logs.push(m), connect: async () => fake.daemon,
     fetchImpl: async (url, init) => { calls.push({ url, body: JSON.parse(init.body) }); return { ok: true, status: 200 }; },
-    timers, now: () => nowMs, readServerId: async () => options.serverId ?? 'srv_R107',
+    timers, now: () => nowMs, serverId: options.serverId ?? 'srv_R107',
     ...(options.reporterServerId ? { reporterServerId: options.reporterServerId } : {}),
   });
   return {

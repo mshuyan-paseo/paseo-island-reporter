@@ -40,7 +40,7 @@ test('R2-G2-03 readConfig failure degrades safely: start resolves, throttled log
     },
     subscribe(fn) { listener = fn; return () => {}; },
   };
-  const reporter = createReporter({ settings, log: (m) => logs.push(m), connect: async () => daemon, fetchImpl: async () => ({ ok: true, status: 200 }), timers, now: () => nowMs, readServerId: async () => 'srv_X' });
+  const reporter = createReporter({ settings, log: (m) => logs.push(m), connect: async () => daemon, fetchImpl: async () => ({ ok: true, status: 200 }), timers, now: () => nowMs, serverId: 'srv_X' });
   try {
     // Before the fix readConfig has no try/catch, so start() rejects here (red).
     await reporter.start();
@@ -71,7 +71,7 @@ test('R2-G2-04 relay reconcile/start failure logs are redacted and capped (C2)',
   // reconcile path: settings.read rejects -> enqueue catch logs.
   const logs1 = [];
   const settings1 = { read: async () => { throw new Error(longMsg); }, subscribe: () => () => {} };
-  const manager1 = createRelayManager({ settings: settings1, log: (m) => logs1.push(m), readLocalServerIdImpl: async () => 'srv_LOCAL' });
+  const manager1 = createRelayManager({ settings: settings1, log: (m) => logs1.push(m), localServerId: 'srv_LOCAL' });
   manager1.start();
   await tick(); await tick();
   const reconcileLog = logs1.find((m) => /reconcile failed/i.test(m));
@@ -84,7 +84,7 @@ test('R2-G2-04 relay reconcile/start failure logs are redacted and capped (C2)',
   const logs2 = [];
   const settings2 = { read: async () => ({ status: 'ready', revision: 'r1', values: { ...baseValues, relayHosts: 'srv_TARGET=target' } }), subscribe: () => () => {} };
   const manager2 = createRelayManager({
-    settings: settings2, log: (m) => logs2.push(m), readLocalServerIdImpl: async () => 'srv_LOCAL',
+    settings: settings2, log: (m) => logs2.push(m), localServerId: 'srv_LOCAL',
     connectRouted: async () => daemon,
     createReporterImpl: () => ({ start: async () => { throw new Error(longMsg); }, stop: () => {} }),
   });
