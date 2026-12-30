@@ -1,3 +1,11 @@
+## Unreleased
+
+### R234 — SDK 精确对齐 `0.23.1`（目标 `v0.3.1`，功能分支 `feat/r234-pir-sdk-0231`，不发版）
+
+- **依赖对齐**：`package.json` 将 runtime `dependencies.@getpaseo/client`、`dependencies.@getpaseo/protocol` 与 `devDependencies.@getpaseo/plugin` 从 `0.23.0` 精确升至 `0.23.1`；`npm install` 同步 `package-lock.json`，只有 `@getpaseo/client`、`@getpaseo/protocol`、`@getpaseo/plugin`、`@getpaseo/relay` 四包的版本、解析地址与完整性摘要随对齐变化（`@getpaseo/relay` 为 `@getpaseo/client` 的传递依赖），无其他依赖升级或新增。插件自身 `version` 保持 `"0.3.0"`，`paseo-plugin.json`（`requirements.paseo` 保持 `>=0.23.0`）不变。
+- **文档同步**：`OVERVIEW.md` 仅将现时态 SDK 版本口径由 `0.23.0` 更新为 `0.23.1`（宿主最低版本底线 `>=0.23.0` 与历史记录保持原样）。
+- **边界**：不改生产代码；`scripts/**`、`shared/private-text-redaction.ts`、`shared/session-state-machine.ts`、`tests/fixtures/path-redaction-vectors.json`、`index.server.ts`、`server/**` 与全部既有测试零 diff；未发版、未打 tag、未推 `main`/`dev`、未安装/重载插件。
+
 ## v0.3.0（2026-12-30）
 
 ### R227 — Wave 2B：Paseo 0.23.0 纯 `0.23.0` 收敛与精简（目标 `v0.3.0`，功能分支 `feat/r227-0230-simplify`，不发版）
